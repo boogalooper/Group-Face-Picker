@@ -1,1 +1,47 @@
+# Personal model: training data, weights, reports and training tools
+/training_data/
+/personal_model/
+/personal_preference.onnx
+/personal_preference.json
+/train_personal_model.py
+/train_personal_model.bat
+/training_requirements.txt
 
+# Local Python runtime, downloaded dependencies, cache and logs
+/runtime/
+/venv/
+/.venv/
+/env/
+
+# Models downloaded by the installer (keep the directory placeholder)
+/models/*
+!/models/.gitkeep
+
+# Local server settings
+/gfp_config.json
+/gfp_config.json.tmp
+
+# Python and test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+*~
+*.swp
+*.swo
+
+# Temporary files and logs
+*.log
+*.tmp
+*.bak

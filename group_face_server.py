@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 APP_NAME = "Group Face Picker"
-VERSION = "0.6.53"
+VERSION = "0.6.54"
 SETTINGS_SCHEMA_VERSION = 10
 SERVER_INSTANCE_ID = uuid.uuid4().hex[:12]
 CACHE_VERSION = 13
@@ -1048,14 +1048,20 @@ class FaceEngine:
         suffix = " (CPU fallback)" if self._using_cpu_fallback else ""
         return str(first) + suffix
 
-    def current_state(self) -> Dict[str, Any]:
-        with self._lock:
+    def current_state(self, wait: bool = True) -> Dict[str, Any]:
+        # Control requests may read an advisory snapshot while initialization
+        # owns the lock; engine transactions retain the locked default.
+        acquired = self._lock.acquire(blocking=wait)
+        try:
             return {
                 "loaded": self._app is not None,
                 "mode": self._mode,
                 "provider": self.provider_name(),
                 "det_size": self._det_size,
             }
+        finally:
+            if acquired:
+                self._lock.release()
 
     def _choose_providers(self, ort: Any, mode: str) -> Tuple[List[Any], bool]:
         """Choose provider order without constructing a duplicate ONNX session.
@@ -4365,7 +4371,7 @@ def _handle_command(payload: Dict[str, Any]) -> Dict[str, Any]:
             "instance_id": SERVER_INSTANCE_ID,
             "settings_revision": settings_revision,
             "settings": _get_runtime_config(),
-            "engine": ENGINE.current_state(),
+            "engine": ENGINE.current_state(wait=False),
             "recommendation_backends": RECOMMENDER.backend_status(),
             "server_root": str(ROOT),
             "run_server_path": str(ROOT / "run_server.bat"),
@@ -4434,6 +4440,24 @@ class ThreadedServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
+def _startup_warmup() -> None:
+    """Prime the existing engine without creating a query or touching photos.
+
+    Share the settings transaction lock with selection/reconfiguration. If a
+    selection wins the race, warmup() recognizes the already warmed sessions.
+    Failure is nonfatal: the normal selection path can retry and report it.
+    """
+    started = time.monotonic()
+    LOGGER.info("[INIT] Background startup warmup started.")
+    try:
+        with SETTINGS_APPLY_LOCK:
+            ENGINE.warmup()
+        LOGGER.info("[INIT] Startup warmup complete in %.2f s. Ready for face search.",
+                    time.monotonic() - started)
+    except Exception:
+        LOGGER.exception("[INIT] Startup warmup failed; the next selection will retry.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=APP_NAME + " local face server")
     current_config = _get_runtime_config()
@@ -4449,13 +4473,14 @@ def main() -> int:
     try:
         _cleanup_disk_cache(force=True)
         LOGGER.info("Group-analysis cache TTL: %d hours since last use.", _get_runtime_config().get("cache_ttl_hours", DEFAULT_CACHE_TTL_HOURS))
-        LOGGER.info("Face model will initialize on the first selection job; control requests remain available.")
+        LOGGER.info("Face models will warm up in the background; control requests remain available.")
         LOGGER.info("Supported source formats: %s", ", ".join(sorted(SUPPORTED_EXTENSIONS)))
         backends = RECOMMENDER.backend_status()
         LOGGER.info("Recommendation backends: public=%s personal=%s", "ready" if backends.get("public", {}).get("ready") else backends.get("public", {}).get("error") or "missing", "ready" if backends.get("personal", {}).get("ready") else backends.get("personal", {}).get("error") or "missing")
         with ThreadedServer((args.host, args.port), JsonLineHandler) as server:
             LOGGER.info("Server ready: %s:%d", args.host, args.port)
             LOGGER.info("Keep this window open while using the Photoshop JSX script. Ctrl+C stops the server.")
+            threading.Thread(target=_startup_warmup, name="model-startup-warmup", daemon=True).start()
             try:
                 server.serve_forever(poll_interval=0.25)
             except KeyboardInterrupt:
