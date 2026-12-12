@@ -19,7 +19,7 @@ var GFP_SHIFT_LAUNCH = !!ScriptUI.environment.keyboardState.shiftKey;
 var GFP_NAME = "Group Face Picker";
 var GFP_UUID = "9a189321-e07f-40ff-8394-156a4bd48cf5";
 var GFP_VERSION = "0.6.54"; // Python server compatibility
-var GFP_CLIENT_VERSION = "0.6.54.4";
+var GFP_CLIENT_VERSION = "0.6.54.6";
 var GFP_DEFAULT_HOST = "127.0.0.1";
 var GFP_DEFAULT_PORT_SEND = 6420;
 var GFP_DEFAULT_PORT_LISTEN = 6421;
@@ -634,11 +634,39 @@ function gfpShowDialog(payload) {
     status.helpTip = recommendation.message || "";
     var bottom = w.add("group"); bottom.orientation = "row"; bottom.alignChildren = ["left", "center"];
     bottom.spacing = 8; bottom.margins = 0;
-    var initialFaceScaleMatch = GFP_SETTINGS.face_scale_match === true;
-    var chFaceScaleMatch = bottom.add("checkbox", undefined, "Подгонять масштаб лица");
-    fixedSize(chFaceScaleMatch, 240, 24);
-    chFaceScaleMatch.value = initialFaceScaleMatch;
-    chFaceScaleMatch.helpTip = "Равномерная подгонка масштаба лица. Поворот включается отдельно в глобальных настройках. Запоминается для следующих вставок.";
+    var placementTitle = bottom.add("statictext", undefined, "При вставке:");
+    fixedSize(placementTitle, 100, 20);
+    var placementOptionsWidth = 100;
+    var chFaceScaleMatch = addPlacementOption("Масштаб лица", "face_scale_match", 132,
+        "Равномерная подгонка масштаба лица. Поворот включается отдельно.");
+    var chClothing = addPlacementOption("Шея и одежда", "align_clothing", 136,
+        "Сопоставляет детали воротника и плеч выбранного дубля. При неуверенном совпадении используется лицо. Читает два кадра перед вставкой.");
+    var chRotation = addPlacementOption("Небольшой поворот", "allow_rotation", 170,
+        "До 8° по одежде при уверенном совпадении, иначе до 5° по линии глаз. Если не хватает краёв исходного кадра, используется совмещение без поворота.");
+
+    function addPlacementOption(label, key, width, tip) {
+        var control = bottom.add("checkbox", undefined, label);
+        fixedSize(control, width, 24);
+        placementOptionsWidth += width;
+        control.value = GFP_SETTINGS[key] === true;
+        control.helpTip = tip + " Настройка сохраняется сразу после переключения.";
+        control.onClick = function () {
+            var previous = GFP_SETTINGS[key] === true;
+            if (initializing || busy) { control.value = previous; return; }
+            var value = control.value === true;
+            if (value === previous) return;
+            var config = gfpNormalizeConfig(GFP_SETTINGS);
+            config[key] = value;
+            try {
+                // Save only locally; do not reconnect to the server or refresh previews.
+                GFP_SETTINGS = gfpSaveConfig(config);
+            } catch (saveError) {
+                control.value = previous;
+                alert("Не удалось сохранить настройку:\n" + gfpErrorText(saveError), GFP_NAME, true);
+            }
+        };
+        return control;
+    }
     var bottomSpacer = bottom.add("group"); bottomSpacer.alignment = ["fill", "center"];
     var actionButtons = bottom.add("group");
     actionButtons.orientation = "row"; actionButtons.alignChildren = ["left", "center"];
@@ -732,14 +760,14 @@ function gfpShowDialog(payload) {
         pager.visible = pageCount > 1; pager.maximumSize.height = pageCount > 1 ? 28 : 0;
         pageLabel.text = "Страница " + (page + 1) + " из " + pageCount;
         previousPage.enabled = page > 0; nextPage.enabled = page + 1 < pageCount;
-        var width = Math.max(650, columns * (cellSize + 6) - 6);
+        var width = Math.max(placementOptionsWidth + 270 + 5 * bottom.spacing, columns * (cellSize + 6) - 6);
         // Set all row widths afresh, including minimum/maximum bounds. A
         // previous large layout must not push fixed controls off a smaller one.
         fixedSize(header, width - 34 - topRow.spacing, 20);
         fixedSize(topRow, width, 24); topRow.alignment = ["fill", "top"];
         fixedSize(toolbarSpacer, Math.max(0, width - 55 - 185 - 250 - 3 * toolbar.spacing), 1);
         fixedSize(toolbar, width, 24); toolbar.alignment = ["fill", "top"];
-        fixedSize(bottomSpacer, Math.max(0, width - 240 - 270 - 2 * bottom.spacing), 1);
+        fixedSize(bottomSpacer, Math.max(0, width - placementOptionsWidth - 270 - 5 * bottom.spacing), 1);
         fixedSize(bottom, width, 26); bottom.alignment = ["fill", "top"];
         grid.preferredSize = [width, -1];
         fixedSize(status, width, 20); status.alignment = ["fill", "top"];
@@ -845,7 +873,11 @@ function gfpShowDialog(payload) {
     previousPage.onClick = function () { resetClicks(); selectIndex(displayOrder[Math.max(0, (page - 1) * pageSize)]); };
     nextPage.onClick = function () { resetClicks(); selectIndex(displayOrder[Math.min(items.length - 1, (page + 1) * pageSize)]); };
     settingsButton.onClick = function () {
-        if (gfpShowSettingsDialog()) {
+        var saved = gfpShowSettingsDialog();
+        chFaceScaleMatch.value = GFP_SETTINGS.face_scale_match === true;
+        chClothing.value = GFP_SETTINGS.align_clothing === true;
+        chRotation.value = GFP_SETTINGS.allow_rotation === true;
+        if (saved) {
             status.text = "Настройки сохранены. Для смены модели рекомендации повторите поиск лица."; w.update();
         }
     };
@@ -873,11 +905,7 @@ function gfpShowDialog(payload) {
     w.center();
     var dialogResult = w.show();
     payload.collect_statistics = GFP_SETTINGS.collect_statistics === true;
-    payload.face_scale_match = chFaceScaleMatch.value === true;
-    if (payload.face_scale_match !== initialFaceScaleMatch) {
-        GFP_SETTINGS.face_scale_match = payload.face_scale_match;
-        try { gfpSaveConfig(GFP_SETTINGS); } catch (saveScaleError) {}
-    }
+    payload.face_scale_match = GFP_SETTINGS.face_scale_match === true;
     clearImages(); loadedImages = [];
     return dialogResult == 1 ? selectedIndex : -1;
 }
@@ -2383,15 +2411,6 @@ function gfpShowSettingsDialog() {
     }
     dlRecommendation.helpTip += "\n" + recommendationStatusText;
 
-    var placementPanel = w.add("panel", undefined, "Совмещение при вставке");
-    placementPanel.orientation = "column"; placementPanel.alignChildren = ["left", "top"]; placementPanel.margins = 8; placementPanel.spacing = 4;
-    var chClothing = placementPanel.add("checkbox", undefined, "Уточнять по шее и одежде");
-    chClothing.value = current.align_clothing === true;
-    chClothing.helpTip = "Сопоставляет детали воротника и плеч выбранного дубля. При неуверенном совпадении используется лицо. Читает два кадра перед вставкой.";
-    var chRotation = placementPanel.add("checkbox", undefined, "Разрешить небольшой поворот");
-    chRotation.value = current.allow_rotation === true;
-    chRotation.helpTip = "До 8° по одежде при уверенном совпадении, иначе до 5° по линии глаз. Если не хватает краёв исходного кадра, используется совмещение без поворота.";
-
     var chCollectStatistics = w.add("checkbox", undefined, "Собирать статистику для обучения");
     chCollectStatistics.value = current.collect_statistics === true;
     chCollectStatistics.helpTip = "После успешной вставки сохраняется базовая пара: выбранное лицо > текущее лицо. Рекомендации модели и остальные кандидаты не считаются проигравшими и не используются для дополнительных сравнений. Данные находятся в training_data рядом с Python-сервером.";
@@ -2418,8 +2437,8 @@ function gfpShowSettingsDialog() {
             analysis_quality: selectedAnalysisQuality,
             group_boundary_search: chGroupBoundarySearch.value === true,
             face_scale_match: current.face_scale_match === true,
-            align_clothing: chClothing.value === true,
-            allow_rotation: chRotation.value === true,
+            align_clothing: current.align_clothing === true,
+            allow_rotation: current.allow_rotation === true,
             collect_statistics: chCollectStatistics.value === true,
             preview_sort: current.preview_sort,
             recommendation_model: gfpReadValueDropdown(dlRecommendation, current.recommendation_model || "public")
@@ -2576,10 +2595,9 @@ function gfpShowSettingsDialog() {
         return true;
     }
 
-    // Сервер недоступен: локально сохраняем только endpoint подключения.
-    // Производительность, кэш, качество анализа и вставка являются серверными
-    // настройками; сохранять их как «ожидающие» значения было бы вторым
-    // источником истины и после перезапуска давало бы конфликт конфигураций.
+    // Сервер недоступен: локально сохраняем endpoint и клиентские настройки.
+    // Производительность, кэш и качество анализа остаются серверными
+    // настройками; не сохраняем их как «ожидающие» значения.
     var offlineConfig = gfpLoadConfig();
     offlineConfig.server_host = resultConfig.server_host;
     offlineConfig.server_port = resultConfig.server_port;
@@ -2588,7 +2606,7 @@ function gfpShowSettingsDialog() {
     offlineConfig.allow_rotation = resultConfig.allow_rotation === true;
     gfpSaveConfig(offlineConfig);
     gfpApplyConfig(offlineConfig);
-    alert("Python-сервер сейчас недоступен. Сохранены адрес/порт подключения Photoshop, параметры совмещения и галочка сбора статистики.\n\nОстальные параметры не изменены: откройте настройки после восстановления соединения и сохраните их на работающем сервере.", GFP_NAME, true);
+    alert("Python-сервер сейчас недоступен. Сохранены адрес/порт подключения Photoshop и галочка сбора статистики.\n\nОстальные параметры не изменены: откройте настройки после восстановления соединения и сохраните их на работающем сервере.", GFP_NAME, true);
     return true;
 }
 
