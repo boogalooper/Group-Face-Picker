@@ -18,10 +18,8 @@ var GFP_SHIFT_LAUNCH = !!ScriptUI.environment.keyboardState.shiftKey;
 
 var GFP_NAME = "Group Face Picker";
 var GFP_UUID = "9a189321-e07f-40ff-8394-156a4bd48cf5";
-var GFP_VERSION = "0.6.54";
-// Experimental fast donor path: unopened files are first tried through Photoshop viewlessDocument.
-// Keep the regular open() path as an automatic fallback and for donors already open by the user.
-var GFP_USE_VIEWLESS_DONOR = true;
+var GFP_VERSION = "0.6.54"; // Python server compatibility
+var GFP_CLIENT_VERSION = "0.6.54.4";
 var GFP_DEFAULT_HOST = "127.0.0.1";
 var GFP_DEFAULT_PORT_SEND = 6420;
 var GFP_DEFAULT_PORT_LISTEN = 6421;
@@ -166,7 +164,7 @@ function gfpMain() {
 
         var payload = {
             app_name: GFP_NAME,
-            version: GFP_VERSION,
+            version: GFP_CLIENT_VERSION,
             query_id: result.query_id,
             previews: result.previews,
             matches: result.matches,
@@ -271,8 +269,8 @@ function gfpPollSelectionJob() {
 }
 
 function gfpReadPhotoshopState() {
-    var info = GFP_AM.documentInfo(), descriptor = info.descriptor;
-    var mode = descriptor.getEnumerationValue(GFP_S2T("mode"));
+    var info = GFP_AM.documentInfo(true, false);
+    var mode = info.mode;
     if (mode != GFP_S2T("RGBColor") && mode != GFP_S2T("RGBColorMode")) {
         throw new Error("Активный документ должен быть в режиме RGB.");
     }
@@ -280,16 +278,16 @@ function gfpReadPhotoshopState() {
     if (!sourceFile || !sourceFile.exists) {
         throw new Error("Активный документ должен быть открыт из существующего файла на диске.");
     }
-    var quickMaskActive = descriptor.hasKey(GFP_S2T("quickMask")) ? descriptor.getBoolean(GFP_S2T("quickMask")) : gfpGetBooleanDocumentProperty("quickMask");
+    var quickMaskActive = gfpGetBooleanDocumentProperty("quickMask");
     var quickMaskOuterBounds = null, quickMaskWasCleared = false;
     try {
         if (quickMaskActive) {
-            try { quickMaskOuterBounds = GFP_AM.selectionBounds(descriptor); } catch (quickMaskBoundsError) {}
-            gfpQuickMask("clearEvent");
+            try { quickMaskOuterBounds = GFP_AM.selectionBounds(); } catch (quickMaskBoundsError) {}
+            GFP_AM.quickMask("clearEvent");
             quickMaskWasCleared = true;
         }
         var actualBounds = null;
-        try { actualBounds = GFP_AM.selectionBounds(quickMaskWasCleared ? null : descriptor); }
+        try { actualBounds = GFP_AM.selectionBounds(); }
         catch (selectionBoundsError) {}
         if (!actualBounds) throw new Error("Сначала выделите лицо прямоугольным выделением или через быструю маску.");
         var bounds = quickMaskOuterBounds || actualBounds;
@@ -297,12 +295,12 @@ function gfpReadPhotoshopState() {
                          right:Math.round(bounds.right), bottom:Math.round(bounds.bottom)};
         if (selection.right <= selection.left || selection.bottom <= selection.top) throw new Error("Выделение пустое.");
         return {documentId:info.id, sourcePath:sourceFile.fsName,
-                sourceXmp:gfpIsRawPath(sourceFile.fsName) ? GFP_AM.documentXmp(descriptor) : "",
+                sourceXmp:gfpIsRawPath(sourceFile.fsName) ? GFP_AM.documentXmp() : "",
                 docWidth:info.width, docHeight:info.height, selection:selection,
                 selectionMask:true, quickMask:quickMaskActive};
     } catch (stateError) {
         if (quickMaskWasCleared) {
-            try { gfpQuickMask("set"); } catch (restoreQuickMaskError) {}
+            try { GFP_AM.quickMask("set"); } catch (restoreQuickMaskError) {}
         }
         throw stateError;
     }
@@ -314,26 +312,10 @@ function gfpIsRawPath(path) {
 }
 
 
-
 function gfpGetBooleanDocumentProperty(name) {
     var property = GFP_S2T(name);
-    var ref = new ActionReference();
-    ref.putProperty(GFP_S2T("property"), property);
-    ref.putEnumerated(GFP_S2T("document"), GFP_S2T("ordinal"), GFP_S2T("targetEnum"));
-    try {
-        return executeActionGet(ref).getBoolean(property);
-    } catch (e) {
-        return false;
-    }
-}
-
-function gfpQuickMask(eventName) {
-    var ref = new ActionReference();
-    ref.putProperty(GFP_S2T("property"), GFP_S2T("quickMask"));
-    ref.putEnumerated(GFP_S2T("document"), GFP_S2T("ordinal"), GFP_S2T("targetEnum"));
-    var desc = new ActionDescriptor();
-    desc.putReference(GFP_S2T("null"), ref);
-    executeAction(GFP_S2T(eventName), desc, DialogModes.NO);
+    var d = GFP_AM.optionalProperty("document", name);
+    try { return d ? d.getBoolean(property) : false; } catch (_) { return false; }
 }
 
 
@@ -342,9 +324,9 @@ function gfpRestoreQuickMaskState(state) {
         return;
     }
     try {
-        gfpSelectDocumentById(state.documentId);
+        GFP_AM.selectDocument(state.documentId);
         if (!gfpGetBooleanDocumentProperty("quickMask")) {
-            gfpQuickMask("set");
+            GFP_AM.quickMask("set");
         }
     } catch (e) {
         // Restoration is best-effort and must never hide the original error.
@@ -356,13 +338,13 @@ function gfpClearSelectionAfterCancel(state) {
         return;
     }
     try {
-        gfpSelectDocumentById(state.documentId);
+        GFP_AM.selectDocument(state.documentId);
 
         // На момент показа главного окна Quick Mask обычно уже временно снята
         // gfpReadPhotoshopState(). Проверяем состояние повторно на случай, если
         // пользователь включил её вручную, пока окно скрипта было открыто.
         if (gfpGetBooleanDocumentProperty("quickMask")) {
-            gfpQuickMask("clearEvent");
+            GFP_AM.quickMask("clearEvent");
         }
 
         GFP_AM.deselect();
@@ -796,11 +778,14 @@ function gfpShowDialog(payload) {
         GFP_SETTINGS.preview_size = requestedSize; GFP_SETTINGS.preview_sort = sortMode;
         try { gfpSaveConfig(GFP_SETTINGS); } catch (saveError) { status.helpTip += "\nНе удалось сохранить клиентские настройки: " + gfpErrorText(saveError); }
     }
-    grid.addEventListener("mousedown", function (event) {
+    // Close only after a complete click, not while the mouse is held down.
+    grid.addEventListener("click", function (event) {
         if (busy || event.button > 0) return;
         var control = event.target;
         while (control && control != grid) {
             if (typeof control.gfpIndex == "number") {
+                event.preventDefault();
+                event.stopPropagation();
                 var index = Number(control.gfpIndex), now = (new Date()).getTime();
                 var doubleClick = lastClickIndex == index && now - lastClickTime <= 650;
                 lastClickIndex = index; lastClickTime = now;
@@ -916,82 +901,80 @@ function gfpRecordPreference(payload, index) {
     }
 }
 
-function gfpTransformLayer(scale, angle, offsetX, offsetY) {
-    // Same center convention as Layer.transform in img2img helper.
-    // One resampling pass for scale/rotation/translation together.
-    if (!isFinite(scale) || scale <= 0 || !isFinite(angle) || !isFinite(offsetX) || !isFinite(offsetY)) {
-        throw new Error("Недопустимые параметры трансформации слоя.");
-    }
-    var desc = new ActionDescriptor();
-    var ref = new ActionReference();
-    ref.putEnumerated(GFP_S2T("layer"), GFP_S2T("ordinal"), GFP_S2T("targetEnum"));
-    desc.putReference(GFP_S2T("null"), ref);
-    desc.putEnumerated(GFP_S2T("freeTransformCenterState"), GFP_S2T("quadCenterState"), GFP_S2T("QCSAverage"));
-    var offset = new ActionDescriptor();
-    offset.putUnitDouble(GFP_S2T("horizontal"), GFP_S2T("pixelsUnit"), offsetX);
-    offset.putUnitDouble(GFP_S2T("vertical"), GFP_S2T("pixelsUnit"), offsetY);
-    desc.putObject(GFP_S2T("offset"), GFP_S2T("offset"), offset);
-    desc.putUnitDouble(GFP_S2T("width"), GFP_S2T("percentUnit"), scale*100);
-    desc.putUnitDouble(GFP_S2T("height"), GFP_S2T("percentUnit"), scale*100);
-    desc.putUnitDouble(GFP_S2T("angle"), GFP_S2T("angleUnit"), angle);
-    executeAction(GFP_S2T("transform"), desc, DialogModes.NO);
-}
 
 // Photoshop access is isolated here, in the same AM-wrapper style as the
 // accompanying Face alignment / Align and fit layers scripts. References are
 // numeric IDs, never Photoshop DOM Document/Layer/Channel/HistoryState objects.
 function GFPActionManager() {
     var s2t = GFP_S2T;
-    this.getDescriptor = function (target, id, byIndex) {
+    this.getProperty = function (target, property, id, byIndex) {
         var r = new ActionReference();
+        r.putProperty(s2t("property"), s2t(property));
         if (id !== undefined && id !== null) {
             if (byIndex) r.putIndex(s2t(target), Number(id));
             else r.putIdentifier(s2t(target), Number(id));
         } else r.putEnumerated(s2t(target), s2t("ordinal"), s2t("targetEnum"));
         return executeActionGet(r);
     };
-    this.getProperty = function (target, property) {
-        var r = new ActionReference();
-        r.putProperty(s2t("property"), s2t(property));
-        r.putEnumerated(s2t(target), s2t("ordinal"), s2t("targetEnum"));
-        return executeActionGet(r);
+    this.optionalProperty = function (target, property, id, byIndex) {
+        try {
+            var d = this.getProperty(target, property, id, byIndex);
+            return d.hasKey(s2t(property)) ? d : null;
+        } catch (e) { return null; }
     };
     this.documentCount = function () {
         return this.getProperty("application", "numberOfDocuments").getInteger(s2t("numberOfDocuments"));
     };
-    this.documentInfo = function (descriptor) {
-        var d = descriptor || this.getDescriptor("document");
-        var resolution = d.getUnitDoubleValue(s2t("resolution"));
+    this.documentID = function (index) {
+        return this.getProperty("document", "documentID", index, index != null).getInteger(s2t("documentID"));
+    };
+    this.documentGeometry = function (id) {
+        var am = this, key = s2t("resolution");
+        var resolution = am.getProperty("document", "resolution", id).getUnitDoubleValue(key);
         function pixels(property) {
-            var key = s2t(property), value = d.getUnitDoubleValue(key);
+            var key = s2t(property), d = am.getProperty("document", property, id), value = d.getUnitDoubleValue(key);
             return d.getUnitDoubleType(key) == s2t("pixelsUnit") ? value : value * resolution / 72;
         }
         var width = pixels("width"), height = pixels("height");
         if (!(resolution > 0) || !(width > 0) || !(height > 0) || !isFinite(width) || !isFinite(height)) {
             throw new Error("Не удалось прочитать геометрию документа через AM.");
         }
-        var depth = 8, profile = "";
-        try { if (d.hasKey(s2t("depth"))) depth = Number(d.getInteger(s2t("depth"))) || 8; } catch (_) {}
-        try { if (d.hasKey(s2t("profile"))) profile = String(d.getString(s2t("profile")) || ""); } catch (_) {}
-        var file = d.hasKey(s2t("fileReference")) ? d.getPath(s2t("fileReference")) : null;
-        return {id:d.getInteger(s2t("documentID")), width:Math.round(width), height:Math.round(height),
-                resolution:resolution, depth:depth, profile:profile, file:file, descriptor:d};
+        return {width:Math.round(width), height:Math.round(height), resolution:resolution};
     };
-    this.selectionBounds = function (descriptor) {
-        var key = s2t("selection"), d = descriptor;
-        if (!d || !d.hasKey(key)) d = this.getProperty("document", "selection");
-        if (!d.hasKey(key)) return null;
+    this.documentInfo = function (readFile, readColor, id) {
+        id = id == null ? this.documentID() : id;
+        var info = this.documentGeometry(id);
+        info.id = id;
+        info.mode = this.getProperty("document", "mode", id).getEnumerationValue(s2t("mode"));
+        if (readColor) {
+            // Unknown color information must not enable the clipboard path.
+            var depth = this.optionalProperty("document", "depth", id), profile = this.optionalProperty("document", "profile", id);
+            info.depth = null;
+            info.profile = null;
+            try { if (depth) info.depth = depth.getInteger(s2t("depth")); } catch (_) {}
+            try { if (profile) info.profile = profile.getString(s2t("profile")); } catch (_) {}
+        }
+        if (readFile) {
+            var file = this.optionalProperty("document", "fileReference", id);
+            info.file = file ? file.getPath(s2t("fileReference")) : null;
+        }
+        return info;
+    };
+    this.selectionBounds = function () {
+        var key = s2t("selection"), d = this.optionalProperty("document", "selection");
+        if (!d) return null;
         var b = d.getObjectValue(key);
         return {left:b.getUnitDoubleValue(s2t("left")), top:b.getUnitDoubleValue(s2t("top")),
                 right:b.getUnitDoubleValue(s2t("right")), bottom:b.getUnitDoubleValue(s2t("bottom"))};
     };
-    this.findDocument = function (path) {
+    this.findDocument = function (path, knownIDs) {
         var count = this.documentCount();
         for (var i = 1; i <= count; i++) {
-            var d = this.getDescriptor("document", i, true);
-            if (d.hasKey(s2t("fileReference")) && gfpSamePath(d.getPath(s2t("fileReference")).fsName, path)) {
-                return this.documentInfo(d);
-            }
+            // Query only the path and ID, not every property of every document.
+            var id = this.documentID(i);
+            if (knownIDs) knownIDs[String(id)] = true;
+            var d = this.optionalProperty("document", "fileReference", id);
+            if (d && gfpSamePath(d.getPath(s2t("fileReference")).fsName, path)) return {id:id};
         }
         return null;
     };
@@ -1007,98 +990,12 @@ function GFPActionManager() {
         d.putPath(s2t("target"), file);
         d.putBoolean(s2t("forceNotify"), false);
         executeAction(s2t("open"), d, DialogModes.NO);
-        return this.documentInfo();
-    };
-    this.openViewless = function (file) {
-        var d = new ActionDescriptor();
-        d.putBoolean(s2t("preferXMPFromACR"), false);
-        d.putPath(charIDToTypeID("File"), file);
-        var result = executeAction(s2t("openViewlessDocument"), d, DialogModes.NO);
-        var ptr = result.getData(s2t("document"));
-        if (!ptr || !ptr.length) throw new Error("Photoshop не вернул viewless document pointer.");
-        return {
-            ptr:ptr,
-            file:file,
-            width:result.getInteger(charIDToTypeID("Wdth")),
-            height:result.getInteger(charIDToTypeID("Hght")),
-            depth:result.hasKey(s2t("depth")) ? result.getInteger(s2t("depth")) : 8,
-            layers:result.hasKey(s2t("layers")) ? result.getInteger(s2t("layers")) : 0,
-            open:true
-        };
-    };
-    this.closeViewless = function (viewless) {
-        if (!viewless || !viewless.open) return;
-        try {
-            var d = new ActionDescriptor();
-            d.putData(s2t("document"), viewless.ptr);
-            executeAction(s2t("closeViewlessDocument"), d, DialogModes.NO);
-        } finally {
-            viewless.open = false;
-        }
-    };
-    this.addViewlessToActiveDocument = function (viewless) {
-        if (!viewless || !viewless.open) throw new Error("Viewless-документ уже закрыт.");
-        var files = new ActionList(), docs = new ActionList(), d = new ActionDescriptor();
-        files.putPath(viewless.file);
-        docs.putData(viewless.ptr);
-        d.putList(s2t("fileList"), files);
-        d.putList(s2t("viewlessDoc"), docs);
-        executeAction(s2t("addLayerFromViewlessDoc"), d, DialogModes.NO);
-        // addLayerFromViewlessDoc consumes/closes the internal TImageDocument.
-        viewless.open = false;
-    };
-    this.makeTemporaryDocument = function (width, height, resolution, depth, profile) {
-        var d = new ActionDescriptor(), doc = new ActionDescriptor();
-        doc.putString(s2t("name"), "__GFP_VIEWLESS_DONOR__");
-        doc.putClass(s2t("mode"), s2t("RGBColorMode"));
-        doc.putUnitDouble(s2t("width"), s2t("pixelsUnit"), Number(width));
-        doc.putUnitDouble(s2t("height"), s2t("pixelsUnit"), Number(height));
-        doc.putUnitDouble(s2t("resolution"), s2t("densityUnit"), Number(resolution) > 0 ? Number(resolution) : 72);
-        doc.putDouble(s2t("pixelScaleFactor"), 1);
-        doc.putEnumerated(s2t("fill"), s2t("fill"), s2t("transparency"));
-        var bits = Number(depth);
-        if (bits != 8 && bits != 16 && bits != 32) bits = 8;
-        doc.putInteger(s2t("depth"), bits);
-        if (profile) doc.putString(s2t("profile"), String(profile));
-        d.putObject(s2t("new"), s2t("document"), doc);
-        executeAction(s2t("make"), d, DialogModes.NO);
-        return this.documentInfo();
-    };
-    this.openViewlessAsTemporaryDocument = function (file, targetInfo) {
-        var viewless = null, temporary = null;
-        try {
-            viewless = this.openViewless(file);
-            temporary = this.makeTemporaryDocument(
-                viewless.width,
-                viewless.height,
-                targetInfo && targetInfo.resolution,
-                targetInfo && targetInfo.depth,
-                targetInfo && targetInfo.profile
-            );
-            this.addViewlessToActiveDocument(viewless);
-            // Do not flatten here. The established GFP order is crop -> flatten;
-            // keeping the same order matters for multilayer files with effects,
-            // adjustments and pixels outside the future crop.
-            var info = this.documentInfo();
-            if (info.width != viewless.width || info.height != viewless.height) {
-                throw new Error("Размер временного viewless-документа изменился после импорта.");
-            }
-            info.viewless = true;
-            return info;
-        } catch (e) {
-            try {
-                if (temporary) {
-                    this.selectDocument(temporary.id);
-                    this.close();
-                }
-            } catch (_) {}
-            try { this.closeViewless(viewless); } catch (_) {}
-            throw e;
-        }
+        return {id:this.documentID()};
     };
     this.historyID = function () {
-        var d = this.getDescriptor("historyState");
-        return d.getInteger(s2t("ID"));
+        var r = new ActionReference();
+        r.putEnumerated(s2t("historyState"), s2t("ordinal"), s2t("targetEnum"));
+        return executeActionGet(r).getInteger(s2t("ID"));
     };
     this.restoreHistory = function (id) {
         var r = new ActionReference(), d = new ActionDescriptor();
@@ -1147,6 +1044,9 @@ function GFPActionManager() {
         // Photoshop activates a layer duplicated into the destination document.
         // Older builds do not return layerID in the action result.
         return null;
+    };
+    this.layerID = function () {
+        return this.getProperty("layer", "layerID").getInteger(s2t("layerID"));
     };
     this.selectLayer = function (id) {
         var r = new ActionReference(), d = new ActionDescriptor();
@@ -1206,128 +1106,200 @@ function GFPActionManager() {
         d.putBoolean(s2t("makeVisible"), false);
         executeAction(s2t("select"), d, DialogModes.NO);
     };
-    this.documentXmp = function (descriptor) {
-        var key = s2t("XMPMetadataAsUTF8"), d = descriptor;
-        try {
-            if (!d || !d.hasKey(key)) d = this.getProperty("document", "XMPMetadataAsUTF8");
-            return d.hasKey(key) ? d.getString(key) : "";
-        } catch (xmpError) { return ""; }
+    this.quickMask = function (eventName) {
+        var ref = new ActionReference();
+        ref.putProperty(s2t("property"), s2t("quickMask"));
+        ref.putEnumerated(s2t("document"), s2t("ordinal"), s2t("targetEnum"));
+        var desc = new ActionDescriptor();
+        desc.putReference(s2t("null"), ref);
+        executeAction(s2t(eventName), desc, DialogModes.NO);
+    };
+    this.transformLayer = function (scale, angle, offsetX, offsetY) {
+        // Same center convention as Layer.transform in img2img helper.
+        // One resampling pass for scale/rotation/translation together.
+        if (!isFinite(scale) || scale <= 0 || !isFinite(angle) || !isFinite(offsetX) || !isFinite(offsetY)) {
+            throw new Error("Недопустимые параметры трансформации слоя.");
+        }
+        var desc = new ActionDescriptor();
+        var ref = new ActionReference();
+        ref.putEnumerated(s2t("layer"), s2t("ordinal"), s2t("targetEnum"));
+        desc.putReference(s2t("null"), ref);
+        desc.putEnumerated(s2t("freeTransformCenterState"), s2t("quadCenterState"), s2t("QCSAverage"));
+        var offset = new ActionDescriptor();
+        offset.putUnitDouble(s2t("horizontal"), s2t("pixelsUnit"), offsetX);
+        offset.putUnitDouble(s2t("vertical"), s2t("pixelsUnit"), offsetY);
+        desc.putObject(s2t("offset"), s2t("offset"), offset);
+        desc.putUnitDouble(s2t("width"), s2t("percentUnit"), scale*100);
+        desc.putUnitDouble(s2t("height"), s2t("percentUnit"), scale*100);
+        desc.putUnitDouble(s2t("angle"), s2t("angleUnit"), angle);
+        executeAction(s2t("transform"), desc, DialogModes.NO);
+    };
+    this.layerBounds = function () {
+        var key = s2t("bounds");
+        var bounds = this.getProperty("layer", "bounds").getObjectValue(key);
+        return {left:bounds.getUnitDoubleValue(s2t("left")),
+                top:bounds.getUnitDoubleValue(s2t("top")),
+                right:bounds.getUnitDoubleValue(s2t("right")),
+                bottom:bounds.getUnitDoubleValue(s2t("bottom"))};
+    };
+    this.moveLayer = function (offsetX, offsetY) {
+        if (!isFinite(offsetX) || !isFinite(offsetY)) throw new Error("Недопустимое смещение слоя.");
+        if (offsetX == 0 && offsetY == 0) return;
+        var ref = new ActionReference(), desc = new ActionDescriptor(), offset = new ActionDescriptor();
+        ref.putEnumerated(s2t("layer"), s2t("ordinal"), s2t("targetEnum"));
+        desc.putReference(s2t("null"), ref);
+        offset.putUnitDouble(s2t("horizontal"), s2t("pixelsUnit"), offsetX);
+        offset.putUnitDouble(s2t("vertical"), s2t("pixelsUnit"), offsetY);
+        desc.putObject(s2t("to"), s2t("offset"), offset);
+        executeAction(s2t("move"), desc, DialogModes.NO);
+    };
+    this.renameLayer = function (name) {
+        var ref = new ActionReference(), desc = new ActionDescriptor(), layer = new ActionDescriptor();
+        ref.putEnumerated(s2t("layer"), s2t("ordinal"), s2t("targetEnum"));
+        desc.putReference(s2t("null"), ref);
+        layer.putString(s2t("name"), name);
+        desc.putObject(s2t("to"), s2t("layer"), layer);
+        executeAction(s2t("set"), desc, DialogModes.NO);
+    };
+    this.closeDocument = function (doc) {
+        this.selectDocument(doc);
+        this.close();
+    };
+    this.makeSelectionMask = function () {
+        var desc = new ActionDescriptor();
+        desc.putClass(s2t("new"), s2t("channel"));
+        var ref = new ActionReference();
+        ref.putEnumerated(s2t("channel"), s2t("channel"), s2t("mask"));
+        desc.putReference(s2t("at"), ref);
+        desc.putEnumerated(s2t("using"), s2t("userMask"), s2t("revealSelection"));
+        executeAction(s2t("make"), desc, DialogModes.NO);
+    };
+    this.makeSelection = function (rect) {
+        var ref = new ActionReference(), desc = new ActionDescriptor(), bounds = new ActionDescriptor();
+        ref.putProperty(s2t("channel"), s2t("selection"));
+        desc.putReference(s2t("null"), ref);
+        bounds.putUnitDouble(s2t("left"), s2t("pixelsUnit"), Number(rect.left));
+        bounds.putUnitDouble(s2t("top"), s2t("pixelsUnit"), Number(rect.top));
+        bounds.putUnitDouble(s2t("right"), s2t("pixelsUnit"), Number(rect.right));
+        bounds.putUnitDouble(s2t("bottom"), s2t("pixelsUnit"), Number(rect.bottom));
+        desc.putObject(s2t("to"), s2t("rectangle"), bounds);
+        executeAction(s2t("set"), desc, DialogModes.NO);
+    };
+    this.flatten = function () {
+        executeAction(s2t("flattenImage"), undefined, DialogModes.NO);
+    };
+    this.documentXmp = function () {
+        var key = s2t("XMPMetadataAsUTF8"), d = this.optionalProperty("document", "XMPMetadataAsUTF8");
+        return d ? d.getString(key) : "";
     };
 }
 
-function gfpReadDocumentGeometry() {
-    return GFP_AM.documentInfo();
-}
-
-function gfpReadLayerBounds() {
-    var key = GFP_S2T("bounds"), ref = new ActionReference();
-    ref.putProperty(GFP_S2T("property"), key);
-    ref.putEnumerated(GFP_S2T("layer"), GFP_S2T("ordinal"), GFP_S2T("targetEnum"));
-    var bounds = executeActionGet(ref).getObjectValue(key);
-    return {left:bounds.getUnitDoubleValue(GFP_S2T("left")),
-            top:bounds.getUnitDoubleValue(GFP_S2T("top")),
-            right:bounds.getUnitDoubleValue(GFP_S2T("right")),
-            bottom:bounds.getUnitDoubleValue(GFP_S2T("bottom"))};
-}
-
-function gfpMoveLayer(offsetX, offsetY) {
-    if (!isFinite(offsetX) || !isFinite(offsetY)) throw new Error("Недопустимое смещение слоя.");
-    if (offsetX == 0 && offsetY == 0) return;
-    var ref = new ActionReference(), desc = new ActionDescriptor(), offset = new ActionDescriptor();
-    ref.putEnumerated(GFP_S2T("layer"), GFP_S2T("ordinal"), GFP_S2T("targetEnum"));
-    desc.putReference(GFP_S2T("null"), ref);
-    offset.putUnitDouble(GFP_S2T("horizontal"), GFP_S2T("pixelsUnit"), offsetX);
-    offset.putUnitDouble(GFP_S2T("vertical"), GFP_S2T("pixelsUnit"), offsetY);
-    desc.putObject(GFP_S2T("to"), GFP_S2T("offset"), offset);
-    executeAction(GFP_S2T("move"), desc, DialogModes.NO);
-}
-
-function gfpRenameLayer(name) {
-    var ref = new ActionReference(), desc = new ActionDescriptor(), layer = new ActionDescriptor();
-    ref.putEnumerated(GFP_S2T("layer"), GFP_S2T("ordinal"), GFP_S2T("targetEnum"));
-    desc.putReference(GFP_S2T("null"), ref);
-    layer.putString(GFP_S2T("name"), name);
-    desc.putObject(GFP_S2T("to"), GFP_S2T("layer"), layer);
-    executeAction(GFP_S2T("set"), desc, DialogModes.NO);
-}
-
-function gfpCloseSourceDocument(doc) {
-    GFP_AM.selectDocument(doc);
-    GFP_AM.close();
-}
 
 function gfpInsertCandidate(payload, index) {
-    if (index < 0 || index >= payload.matches.length) {
-        return false;
+    if (index < 0 || index >= payload.matches.length) return false;
+
+    var response = gfpApiRequest({
+        command: "prepare_crop",
+        align_clothing: GFP_SETTINGS.align_clothing === true,
+        query_id: payload.query_id,
+        index: index,
+        face_scale_match: payload.face_scale_match === true
+    }, 120000);
+    if (!response || response.type != "answer" || !response.message) {
+        throw new Error(response && response.type == "error" ? String(response.message) :
+            "Python-сервер не ответил при подготовке фрагмента за 120 секунд. Повторите поиск лица.");
     }
 
-    var targetHistory = null;
-    var sourceDocument = null;
-    var sourceHistory = null;
-    var sourceWasAlreadyOpen = false;
-    var sourceOpenedByScript = false;
-    var savedTargetSelection = null;
-    var insertStage = "подготовка фрагмента";
-
+    var dialogs = app.displayDialogs, targetHistory = null, target = payload.target.document_id;
+    var transaction = {savedSelection:null}, executionError = null, completed = false;
+    var callback = "__gfpInsertHistory", previousCallback = $.global[callback];
     try {
-        var response = gfpApiRequest({
-            command: "prepare_crop",
-            align_clothing: GFP_SETTINGS.align_clothing === true,
-            query_id: payload.query_id,
-            index: index,
-            face_scale_match: payload.face_scale_match === true
-        }, 120000);
-
-        if (!response || response.type != "answer" || !response.message) {
-            throw new Error(response && response.type == "error" ? String(response.message) :
-                "Python-сервер не ответил при подготовке фрагмента за 120 секунд. Повторите поиск лица.");
-        }
-
-        var item = response.message;
-        var target = gfpSelectDocumentById(payload.target.document_id);
+        app.displayDialogs = DialogModes.NO;
+        GFP_AM.selectDocument(target);
         targetHistory = GFP_AM.historyID();
+        // Единственное обращение к DOM: AM не предоставляет suspendHistory.
+        $.global[callback] = function () {
+            try {
+                completed = gfpInsertPrepared(payload, response.message, target, transaction);
+            } catch (error) { executionError = error; }
+        };
+        app.activeDocument.suspendHistory("Замена лица", callback + "()");
+        if (executionError) throw executionError;
+        if (!completed) throw new Error("Вставка лица не завершена.");
+        return true;
+    } catch (error) {
+        var recoveryErrors = [], targetRestored = false;
+        if (targetHistory !== null) {
+            try {
+                GFP_AM.selectDocument(target);
+                GFP_AM.restoreHistory(targetHistory);
+                targetRestored = true;
+            } catch (restoreTargetError) {
+                recoveryErrors.push("Не удалось откатить целевой документ: " + gfpErrorText(restoreTargetError));
+            }
+        }
+        if (transaction.savedSelection && !targetRestored) {
+            try {
+                GFP_AM.selectDocument(target);
+                GFP_AM.loadSelection(transaction.savedSelection);
+                GFP_AM.deleteChannel(transaction.savedSelection);
+                GFP_AM.selectRGB();
+            } catch (restoreSelectionError) {
+                recoveryErrors.push("Не удалось восстановить выделение; временный канал сохранён, если он ещё существует: " + transaction.savedSelection);
+            }
+        }
+        if (recoveryErrors.length) throw new Error(gfpErrorText(error) + "\n\n" + recoveryErrors.join("\n"));
+        throw error;
+    } finally {
+        $.global[callback] = previousCallback;
+        app.displayDialogs = dialogs;
+    }
+}
 
-        var targetGeometry = gfpReadDocumentGeometry();
+function gfpInsertPrepared(payload, item, target, transaction) {
+    var sourceDocument = null, sourcePath = null, sourceHistory = null;
+    var sourceWasAlreadyOpen = false, previouslyOpenIDs = {}, sourceOpenedByScript = false;
+    var insertStage = "подготовка фрагмента";
+    try {
+        var targetGeometry = GFP_AM.documentInfo(false, true, target);
+        var originalLayerID = GFP_AM.layerID();
         if (targetGeometry.width != Number(payload.target.doc_width) || targetGeometry.height != Number(payload.target.doc_height)) {
             throw new Error("Размер целевого документа изменился после анализа. Сделайте выделение заново и снова запустите JSX.");
         }
 
-        // Уже открытый пользователем донор должен использовать именно текущее
-        // состояние открытого документа (включая несохранённые правки), поэтому
-        // для него сохраняем прежний history-based путь. Закрытый файл сначала
-        // пробуем загрузить через viewlessDocument во временный документ размера
-        // исходника; если конкретный формат/версия Photoshop это не поддерживает,
-        // автоматически возвращаемся к прежнему обычному open().
-        var sourceInfo = GFP_AM.findDocument(item.source_path);
+        // Используем открытый пользователем документ с несохранёнными правками
+        // либо один раз открываем исходный файл обычным способом.
+        insertStage = "открытие исходного документа";
+        sourcePath = item.source_path;
+        var sourceInfo = GFP_AM.findDocument(sourcePath, previouslyOpenIDs);
         sourceWasAlreadyOpen = !!sourceInfo;
-        if (!sourceInfo) {
-            if (GFP_USE_VIEWLESS_DONOR) {
-                try {
-                    sourceInfo = GFP_AM.openViewlessAsTemporaryDocument(new File(item.source_path), targetGeometry);
-                    sourceOpenedByScript = true;
-                } catch (viewlessOpenError) {
-                    // openViewlessAsTemporaryDocument already closes every partial
-                    // temporary/viewless resource. Restore target before fallback.
-                    GFP_AM.selectDocument(target);
-                    sourceInfo = GFP_AM.open(new File(item.source_path));
-                    sourceOpenedByScript = true;
-                }
-            } else {
-                sourceInfo = GFP_AM.open(new File(item.source_path));
-                sourceOpenedByScript = true;
-            }
-        } else GFP_AM.selectDocument(sourceInfo.id);
+        if (sourceWasAlreadyOpen) {
+            GFP_AM.selectDocument(sourceInfo.id);
+        } else {
+            var sourceFile = new File(sourcePath);
+            if (!sourceFile.exists) throw new Error("Файл-донор не найден: " + sourcePath);
+            sourceOpenedByScript = true;
+            sourceInfo = GFP_AM.open(sourceFile);
+        }
         sourceDocument = sourceInfo.id;
+        // If Photoshop reused an existing document after a missing path property,
+        // it must not be closed or discarded as a newly opened donor.
+        if (previouslyOpenIDs[String(sourceDocument)]) {
+            sourceWasAlreadyOpen = true;
+            sourceOpenedByScript = false;
+        }
         if (sourceDocument == target) {
             sourceDocument = null;
             sourceOpenedByScript = false;
             throw new Error("Нельзя использовать целевой документ как файл-донор.");
         }
+        if (sourceWasAlreadyOpen) sourceHistory = GFP_AM.historyID();
+        insertStage = "чтение свойств исходного документа";
+        sourceInfo = GFP_AM.documentInfo(false, true, sourceDocument);
         var openedSourceWidth = sourceInfo.width;
         var openedSourceHeight = sourceInfo.height;
         var analysisSourceWidth = Number(item.source_width);
         var analysisSourceHeight = Number(item.source_height);
-        if (sourceWasAlreadyOpen) sourceHistory = GFP_AM.historyID();
 
         var expectedWidth = Number(payload.target.selection.right) - Number(payload.target.selection.left);
         var expectedHeight = Number(payload.target.selection.bottom) - Number(payload.target.selection.top);
@@ -1441,13 +1413,13 @@ function gfpInsertCandidate(payload, index) {
         insertStage = "обрезка исходного фрагмента";
         GFP_AM.crop(cropLeft, cropTop, cropRight, cropBottom);
 
-        var croppedGeometry = gfpReadDocumentGeometry();
+        var croppedGeometry = GFP_AM.documentGeometry();
         if (croppedGeometry.width != sourceCropWidth || croppedGeometry.height != sourceCropHeight) {
             throw new Error("Внутренняя проверка crop не пройдена: Photoshop изменил размер исходного фрагмента.");
         }
 
         // Preserve the established semantics exactly: crop first, then flatten.
-        executeAction(GFP_S2T("flattenImage"), undefined, DialogModes.NO);
+        GFP_AM.flatten();
         var actualScale = faceScaleEnabled ? faceScale : 1.0;
         // For an unscaled, unrotated raster fragment, paste at the center of
         // its exact destination rectangle. Keep the crop margin and fitted
@@ -1458,20 +1430,21 @@ function gfpInsertCandidate(payload, index) {
             (affinePlacement ? affinePlacement.centerY - sourceCropHeight * 0.5 : placementOffsetY));
         var pasteRect = {left:pasteLeft, top:pasteTop,
                          right:pasteLeft + sourceCropWidth, bottom:pasteTop + sourceCropHeight};
-        var sourceMode = croppedGeometry.descriptor.getEnumerationValue(GFP_S2T("mode"));
+        var sourceMode = sourceInfo.mode;
         // Retain the original duplicate path for out-of-canvas fragments and
         // nonmatching color modes/profiles/depths (clipboard conversion).
         var directPaste = actualScale == 1.0 && rotationDegrees == 0 &&
             pasteRect.left >= 0 && pasteRect.top >= 0 &&
             pasteRect.right <= targetGeometry.width && pasteRect.bottom <= targetGeometry.height &&
             (sourceMode == GFP_S2T("RGBColor") || sourceMode == GFP_S2T("RGBColorMode")) &&
-            (croppedGeometry.depth == 8 || croppedGeometry.depth == 16) &&
-            croppedGeometry.depth == targetGeometry.depth && croppedGeometry.profile == targetGeometry.profile;
+            (sourceInfo.depth == 8 || sourceInfo.depth == 16) &&
+            sourceInfo.depth == targetGeometry.depth && sourceInfo.profile !== null &&
+            targetGeometry.profile !== null && sourceInfo.profile == targetGeometry.profile;
         var insertedLayerID = null;
         insertStage = "копирование слоя в целевой документ";
         if (directPaste) {
             GFP_AM.selectRGB();
-            gfpSetRectangleSelection({left:0, top:0, right:sourceCropWidth, bottom:sourceCropHeight});
+            GFP_AM.makeSelection({left:0, top:0, right:sourceCropWidth, bottom:sourceCropHeight});
             GFP_AM.copyPixels();
         } else {
             insertedLayerID = GFP_AM.duplicateLayerTo(target);
@@ -1483,7 +1456,7 @@ function gfpInsertCandidate(payload, index) {
             sourceHistory = null;
             sourceDocument = null;
         } else {
-            gfpCloseSourceDocument(sourceDocument);
+            GFP_AM.closeDocument(sourceDocument);
             sourceDocument = null;
             sourceOpenedByScript = false;
             sourceHistory = null;
@@ -1492,27 +1465,30 @@ function gfpInsertCandidate(payload, index) {
         GFP_AM.selectDocument(target);
         if (!directPaste) {
             if (insertedLayerID !== null) GFP_AM.selectLayer(insertedLayerID);
+            if (GFP_AM.layerID() == originalLayerID) throw new Error("Photoshop не создал новый слой при дублировании.");
             GFP_AM.layerToFront();
         }
 
         // Preserve the exact original selection (including Quick Mask and
         // feathering). The temporary paste rectangle must never become the mask.
         insertStage = "сохранение исходного выделения";
-        if (gfpHasSelection()) {
+        if (payload.target.selection_mask || GFP_AM.selectionBounds()) {
             var selectionName = "GFP selection " + (new Date()).getTime() + " " + Math.round(Math.random() * 1000000000);
-            savedTargetSelection = GFP_AM.saveSelection(selectionName);
+            transaction.savedSelection = selectionName;
+            GFP_AM.saveSelection(selectionName);
             GFP_AM.deselect();
         }
         GFP_AM.selectRGB();
 
         if (directPaste) {
             insertStage = "вставка фрагмента по выделению";
-            gfpSetRectangleSelection(pasteRect);
+            GFP_AM.makeSelection(pasteRect);
             GFP_AM.pastePixels();
+            if (GFP_AM.layerID() == originalLayerID) throw new Error("Photoshop не создал новый слой при вставке.");
             GFP_AM.deselect();
             GFP_AM.layerToFront();
         } else {
-            var layerBounds = gfpReadLayerBounds();
+            var layerBounds = GFP_AM.layerBounds();
             var layerWidth = layerBounds.right - layerBounds.left;
             var layerHeight = layerBounds.bottom - layerBounds.top;
             var initialCenterX = (layerBounds.left + layerBounds.right) * 0.5;
@@ -1533,15 +1509,15 @@ function gfpInsertCandidate(payload, index) {
                 }
                 insertStage = "позиционирование фрагмента";
                 // Translation only: avoid a resampling transform at 100% scale.
-                gfpMoveLayer(finalCenterX - initialCenterX, finalCenterY - initialCenterY);
+                GFP_AM.moveLayer(finalCenterX - initialCenterX, finalCenterY - initialCenterY);
             } else {
                 insertStage = "масштабирование, поворот и позиционирование фрагмента";
-                gfpTransformLayer(actualScale, rotationDegrees,
+                GFP_AM.transformLayer(actualScale, rotationDegrees,
                     finalCenterX - initialCenterX, finalCenterY - initialCenterY);
                 if (!affinePlacement) {
                     // A post-scale coverage check remains necessary. Translation
                     // does not affect dimensions, so no further bounds read is needed.
-                    var transformedBounds = gfpReadLayerBounds();
+                    var transformedBounds = GFP_AM.layerBounds();
                     if (Math.round(transformedBounds.right - transformedBounds.left) < expectedWidth ||
                             Math.round(transformedBounds.bottom - transformedBounds.top) < expectedHeight) {
                         throw new Error("Photoshop округлил масштабированный слой меньше целевой области. Операция отменена.");
@@ -1549,65 +1525,42 @@ function gfpInsertCandidate(payload, index) {
                 }
             }
         }
-        gfpRenameLayer("Face from " + String(item.name));
+        GFP_AM.renameLayer("Face from " + String(item.name));
 
         insertStage = "восстановление выделения для маски";
-        if (savedTargetSelection) {
-            GFP_AM.loadSelection(savedTargetSelection);
-            GFP_AM.deleteChannel(savedTargetSelection);
-            savedTargetSelection = null;
+        if (transaction.savedSelection) {
+            GFP_AM.loadSelection(transaction.savedSelection);
+            GFP_AM.deleteChannel(transaction.savedSelection);
+            transaction.savedSelection = null;
             GFP_AM.selectRGB();
         }
         if (payload.target.selection_mask) {
             insertStage = "создание маски слоя";
-            // Маска создаётся для любого исходного выделения. Для Quick Mask
-            // в целевом документе сохраняется точная непрямоугольная selection;
-            // для обычного marquee это прямоугольная selection. Переключение
-            // документов обычно её не меняет, но прямоугольник можно безопасно
-            // восстановить по сохранённым bounds, если Photoshop её потерял.
-            if (!gfpHasSelection()) {
-                if (payload.target.quick_mask) {
-                    throw new Error("Форма выделения Quick Mask была потеряна до создания маски слоя.");
-                }
-                gfpSetRectangleSelection(payload.target.selection);
-            }
-            gfpMakeSelectionMask();
+            GFP_AM.makeSelectionMask();
         }
         return true;
     } catch (insertError) {
-        var recoveryErrors = [], targetRestored = false;
+        var recoveryErrors = [];
         try {
-            if (sourceDocument) {
+            // Если open завершился ошибкой уже после появления документа,
+            // закрываем только найденный по точному пути новый донор.
+            // Не повторяем открытие и не продолжаем импорт после ошибки.
+            if (sourceOpenedByScript && sourceDocument === null) {
+                var partialSource = GFP_AM.findDocument(sourcePath);
+                if (partialSource && partialSource.id != payload.target.document_id && !previouslyOpenIDs[String(partialSource.id)]) {
+                    sourceDocument = partialSource.id;
+                }
+            }
+            if (sourceDocument !== null) {
                 if (sourceWasAlreadyOpen && sourceHistory !== null) {
                     GFP_AM.selectDocument(sourceDocument);
                     GFP_AM.restoreHistory(sourceHistory);
                 } else if (sourceOpenedByScript) {
-                    gfpCloseSourceDocument(sourceDocument);
+                    GFP_AM.closeDocument(sourceDocument);
                 }
             }
         } catch (restoreSourceError) {
             recoveryErrors.push("Не удалось восстановить или закрыть донор: " + gfpErrorText(restoreSourceError));
-        }
-        try {
-            if (targetHistory !== null) {
-                GFP_AM.selectDocument(payload.target.document_id);
-                GFP_AM.restoreHistory(targetHistory);
-                targetRestored = true;
-            }
-        } catch (restoreTargetError) {
-            recoveryErrors.push("Не удалось откатить целевой документ: " + gfpErrorText(restoreTargetError));
-        }
-        // A successful history rollback already removed this channel. If the
-        // rollback failed, recover the exact selection before deleting its copy.
-        if (savedTargetSelection && !targetRestored) {
-            try {
-                GFP_AM.selectDocument(payload.target.document_id);
-                GFP_AM.loadSelection(savedTargetSelection);
-                GFP_AM.deleteChannel(savedTargetSelection);
-                GFP_AM.selectRGB();
-            } catch (removeSavedSelectionError) {
-                recoveryErrors.push("Не удалось восстановить выделение; временный канал сохранён, если он ещё существует: " + savedTargetSelection);
-            }
         }
         throw new Error("Этап вставки: " + insertStage + ".\n" + gfpErrorText(insertError) +
             (recoveryErrors.length ? "\n\n" + recoveryErrors.join("\n") : ""));
@@ -1622,42 +1575,7 @@ function gfpDistance(x1, y1, x2, y2) {
 }
 
 // Caller already selected the target document. Do not activate it a second time.
-function gfpHasSelection() {
-    var property = GFP_S2T("selection"), ref = new ActionReference();
-    ref.putProperty(GFP_S2T("property"), property);
-    ref.putEnumerated(GFP_S2T("document"), GFP_S2T("ordinal"), GFP_S2T("targetEnum"));
-    try {
-        return executeActionGet(ref).hasKey(property);
-    } catch (e) {
-        return false;
-    }
-}
 
-function gfpMakeSelectionMask() {
-    var desc = new ActionDescriptor();
-    desc.putClass(GFP_S2T("new"), GFP_S2T("channel"));
-    var ref = new ActionReference();
-    ref.putEnumerated(GFP_S2T("channel"), GFP_S2T("channel"), GFP_S2T("mask"));
-    desc.putReference(GFP_S2T("at"), ref);
-    desc.putEnumerated(GFP_S2T("using"), GFP_S2T("userMask"), GFP_S2T("revealSelection"));
-    executeAction(GFP_S2T("make"), desc, DialogModes.NO);
-}
-
-function gfpSelectDocumentById(documentId) {
-    return GFP_AM.selectDocument(documentId);
-}
-
-function gfpSetRectangleSelection(rect) {
-    var ref = new ActionReference(), desc = new ActionDescriptor(), bounds = new ActionDescriptor();
-    ref.putProperty(GFP_S2T("channel"), GFP_S2T("selection"));
-    desc.putReference(GFP_S2T("null"), ref);
-    bounds.putUnitDouble(GFP_S2T("left"), GFP_S2T("pixelsUnit"), Number(rect.left));
-    bounds.putUnitDouble(GFP_S2T("top"), GFP_S2T("pixelsUnit"), Number(rect.top));
-    bounds.putUnitDouble(GFP_S2T("right"), GFP_S2T("pixelsUnit"), Number(rect.right));
-    bounds.putUnitDouble(GFP_S2T("bottom"), GFP_S2T("pixelsUnit"), Number(rect.bottom));
-    desc.putObject(GFP_S2T("to"), GFP_S2T("rectangle"), bounds);
-    executeAction(GFP_S2T("set"), desc, DialogModes.NO);
-}
 
 function gfpSamePath(left, right) {
     try {
