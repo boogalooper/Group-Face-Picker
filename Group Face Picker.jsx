@@ -18,7 +18,7 @@ var GFP_SHIFT_LAUNCH = !!ScriptUI.environment.keyboardState.shiftKey;
 
 var GFP_NAME = "Group Face Picker";
 var GFP_UUID = "9a189321-e07f-40ff-8394-156a4bd48cf5";
-var GFP_VERSION = "0.6.53";
+var GFP_VERSION = "0.6.54";
 // Experimental fast donor path: unopened files are first tried through Photoshop viewlessDocument.
 // Keep the regular open() path as an automatic fallback and for donors already open by the user.
 var GFP_USE_VIEWLESS_DONOR = true;
@@ -1118,6 +1118,17 @@ function GFPActionManager() {
         d.putEnumerated(s2t("cropAspectRatioModeKey"), s2t("cropAspectRatioModeClass"), s2t("pureAspectRatio"));
         executeAction(s2t("crop"), d, DialogModes.NO);
     };
+    this.copyPixels = function () {
+        var d = new ActionDescriptor();
+        d.putString(s2t("copyHint"), "pixels");
+        executeAction(s2t("copyEvent"), d, DialogModes.NO);
+    };
+    this.pastePixels = function () {
+        var d = new ActionDescriptor();
+        d.putEnumerated(s2t("antiAlias"), s2t("antiAliasType"), s2t("antiAliasNone"));
+        d.putClass(s2t("as"), s2t("pixel"));
+        executeAction(s2t("paste"), d, DialogModes.NO);
+    };
     this.duplicateLayerTo = function (documentID) {
         var r = new ActionReference(), to = new ActionReference(), d = new ActionDescriptor();
         r.putEnumerated(s2t("layer"), s2t("ordinal"), s2t("targetEnum"));
@@ -1437,8 +1448,34 @@ function gfpInsertCandidate(payload, index) {
 
         // Preserve the established semantics exactly: crop first, then flatten.
         executeAction(GFP_S2T("flattenImage"), undefined, DialogModes.NO);
+        var actualScale = faceScaleEnabled ? faceScale : 1.0;
+        // For an unscaled, unrotated raster fragment, paste at the center of
+        // its exact destination rectangle. Keep the crop margin and fitted
+        // eye/clothing offset; the original face selection is only the mask.
+        var pasteLeft = Math.round(Number(payload.target.selection.left) +
+            (affinePlacement ? affinePlacement.centerX - sourceCropWidth * 0.5 : placementOffsetX));
+        var pasteTop = Math.round(Number(payload.target.selection.top) +
+            (affinePlacement ? affinePlacement.centerY - sourceCropHeight * 0.5 : placementOffsetY));
+        var pasteRect = {left:pasteLeft, top:pasteTop,
+                         right:pasteLeft + sourceCropWidth, bottom:pasteTop + sourceCropHeight};
+        var sourceMode = croppedGeometry.descriptor.getEnumerationValue(GFP_S2T("mode"));
+        // Retain the original duplicate path for out-of-canvas fragments and
+        // nonmatching color modes/profiles/depths (clipboard conversion).
+        var directPaste = actualScale == 1.0 && rotationDegrees == 0 &&
+            pasteRect.left >= 0 && pasteRect.top >= 0 &&
+            pasteRect.right <= targetGeometry.width && pasteRect.bottom <= targetGeometry.height &&
+            (sourceMode == GFP_S2T("RGBColor") || sourceMode == GFP_S2T("RGBColorMode")) &&
+            (croppedGeometry.depth == 8 || croppedGeometry.depth == 16) &&
+            croppedGeometry.depth == targetGeometry.depth && croppedGeometry.profile == targetGeometry.profile;
+        var insertedLayerID = null;
         insertStage = "копирование слоя в целевой документ";
-        var insertedLayerID = GFP_AM.duplicateLayerTo(target);
+        if (directPaste) {
+            GFP_AM.selectRGB();
+            gfpSetRectangleSelection({left:0, top:0, right:sourceCropWidth, bottom:sourceCropHeight});
+            GFP_AM.copyPixels();
+        } else {
+            insertedLayerID = GFP_AM.duplicateLayerTo(target);
+        }
 
         if (sourceWasAlreadyOpen) {
             GFP_AM.selectDocument(sourceDocument);
@@ -1453,15 +1490,14 @@ function gfpInsertCandidate(payload, index) {
         }
 
         GFP_AM.selectDocument(target);
-        if (insertedLayerID !== null) GFP_AM.selectLayer(insertedLayerID);
-        GFP_AM.layerToFront();
+        if (!directPaste) {
+            if (insertedLayerID !== null) GFP_AM.selectLayer(insertedLayerID);
+            GFP_AM.layerToFront();
+        }
 
-        // Transform the whole donor layer, not only pixels currently inside
-        // the original face selection. The donor may initially be elsewhere
-        // on the canvas, so Photoshop would report an empty selected area.
-        // Keep the actual selection (including Quick Mask/feathering) in a
-        // temporary alpha channel, then restore it before creating the mask.
-        insertStage = "сохранение выделения перед трансформацией";
+        // Preserve the exact original selection (including Quick Mask and
+        // feathering). The temporary paste rectangle must never become the mask.
+        insertStage = "сохранение исходного выделения";
         if (gfpHasSelection()) {
             var selectionName = "GFP selection " + (new Date()).getTime() + " " + Math.round(Math.random() * 1000000000);
             savedTargetSelection = GFP_AM.saveSelection(selectionName);
@@ -1469,40 +1505,47 @@ function gfpInsertCandidate(payload, index) {
         }
         GFP_AM.selectRGB();
 
-        var layerBounds = gfpReadLayerBounds();
-        var layerWidth = layerBounds.right - layerBounds.left;
-        var layerHeight = layerBounds.bottom - layerBounds.top;
-        var actualScale = faceScaleEnabled ? faceScale : 1.0;
-        var initialCenterX = (layerBounds.left + layerBounds.right) * 0.5;
-        var initialCenterY = (layerBounds.top + layerBounds.bottom) * 0.5;
-        var finalCenterX, finalCenterY;
-        if (affinePlacement) {
-            finalCenterX = Number(payload.target.selection.left) + affinePlacement.centerX;
-            finalCenterY = Number(payload.target.selection.top) + affinePlacement.centerY;
+        if (directPaste) {
+            insertStage = "вставка фрагмента по выделению";
+            gfpSetRectangleSelection(pasteRect);
+            GFP_AM.pastePixels();
+            GFP_AM.deselect();
+            GFP_AM.layerToFront();
         } else {
-            // Equivalent to the old TOPLEFT resize followed by translation,
-            // but calculated from the original bounds before a single transform.
-            finalCenterX = Number(payload.target.selection.left) + placementOffsetX + layerWidth * actualScale * 0.5;
-            finalCenterY = Number(payload.target.selection.top) + placementOffsetY + layerHeight * actualScale * 0.5;
-        }
-        if (actualScale == 1.0 && rotationDegrees == 0) {
-            if (Math.round(layerWidth) != sourceCropWidth || Math.round(layerHeight) != sourceCropHeight) {
-                throw new Error("Photoshop изменил размер вставленного слоя. Операция отменена: масштабирование выключено.");
+            var layerBounds = gfpReadLayerBounds();
+            var layerWidth = layerBounds.right - layerBounds.left;
+            var layerHeight = layerBounds.bottom - layerBounds.top;
+            var initialCenterX = (layerBounds.left + layerBounds.right) * 0.5;
+            var initialCenterY = (layerBounds.top + layerBounds.bottom) * 0.5;
+            var finalCenterX, finalCenterY;
+            if (affinePlacement) {
+                finalCenterX = Number(payload.target.selection.left) + affinePlacement.centerX;
+                finalCenterY = Number(payload.target.selection.top) + affinePlacement.centerY;
+            } else {
+                // Equivalent to the old TOPLEFT resize followed by translation,
+                // but calculated from the original bounds before a single transform.
+                finalCenterX = Number(payload.target.selection.left) + placementOffsetX + layerWidth * actualScale * 0.5;
+                finalCenterY = Number(payload.target.selection.top) + placementOffsetY + layerHeight * actualScale * 0.5;
             }
-            insertStage = "позиционирование фрагмента";
-            // Translation only: avoid a resampling transform at 100% scale.
-            gfpMoveLayer(finalCenterX - initialCenterX, finalCenterY - initialCenterY);
-        } else {
-            insertStage = "масштабирование, поворот и позиционирование фрагмента";
-            gfpTransformLayer(actualScale, rotationDegrees,
-                finalCenterX - initialCenterX, finalCenterY - initialCenterY);
-            if (!affinePlacement) {
-                // A post-scale coverage check remains necessary. Translation
-                // does not affect dimensions, so no further bounds read is needed.
-                var transformedBounds = gfpReadLayerBounds();
-                if (Math.round(transformedBounds.right - transformedBounds.left) < expectedWidth ||
-                        Math.round(transformedBounds.bottom - transformedBounds.top) < expectedHeight) {
-                    throw new Error("Photoshop округлил масштабированный слой меньше целевой области. Операция отменена.");
+            if (actualScale == 1.0 && rotationDegrees == 0) {
+                if (Math.round(layerWidth) != sourceCropWidth || Math.round(layerHeight) != sourceCropHeight) {
+                    throw new Error("Photoshop изменил размер вставленного слоя. Операция отменена: масштабирование выключено.");
+                }
+                insertStage = "позиционирование фрагмента";
+                // Translation only: avoid a resampling transform at 100% scale.
+                gfpMoveLayer(finalCenterX - initialCenterX, finalCenterY - initialCenterY);
+            } else {
+                insertStage = "масштабирование, поворот и позиционирование фрагмента";
+                gfpTransformLayer(actualScale, rotationDegrees,
+                    finalCenterX - initialCenterX, finalCenterY - initialCenterY);
+                if (!affinePlacement) {
+                    // A post-scale coverage check remains necessary. Translation
+                    // does not affect dimensions, so no further bounds read is needed.
+                    var transformedBounds = gfpReadLayerBounds();
+                    if (Math.round(transformedBounds.right - transformedBounds.left) < expectedWidth ||
+                            Math.round(transformedBounds.bottom - transformedBounds.top) < expectedHeight) {
+                        throw new Error("Photoshop округлил масштабированный слой меньше целевой области. Операция отменена.");
+                    }
                 }
             }
         }
