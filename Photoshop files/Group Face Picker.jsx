@@ -19,7 +19,7 @@ var GFP_SHIFT_LAUNCH = !!ScriptUI.environment.keyboardState.shiftKey;
 var GFP_NAME = "Group Face Picker";
 var GFP_UUID = "9a189321-e07f-40ff-8394-156a4bd48cf5";
 var GFP_VERSION = "0.6.54"; // Python server compatibility
-var GFP_CLIENT_VERSION = "0.6.54.6";
+var GFP_CLIENT_VERSION = "0.6.54.17";
 var GFP_DEFAULT_HOST = "127.0.0.1";
 var GFP_DEFAULT_PORT_SEND = 6420;
 var GFP_DEFAULT_PORT_LISTEN = 6421;
@@ -113,6 +113,7 @@ function gfpMain() {
 
         var response = gfpApiRequest({
             command: "select",
+            adaptive_placement: true,
             source_path: state.sourcePath,
             source_xmp: state.sourceXmp,
             doc_width: state.docWidth,
@@ -450,6 +451,135 @@ function gfpFitFaceGeometry(source, target, baseScale, allowScale) {
     return { scale: scale, offsetX: dx, offsetY: dy };
 }
 
+function gfpPlanPlacement(item, allowRotation, width, height, sw, sh) {
+    var source = [], raw = item.candidate_kps_normalized || [];
+    var target = item.target_kps_offsets || item.target_eye_offsets || [];
+    for (var i = 0; i < raw.length; i++) source.push([raw[i][0] * sw, raw[i][1] * sh]);
+    if (source.length < 2 || target.length < 2)
+        throw new Error("Сервер не вернул геометрию глаз для вставки.");
+    var sx = (source[0][0] + source[1][0]) / 2, sy = (source[0][1] + source[1][1]) / 2;
+    var tx = (target[0][0] + target[1][0]) / 2, ty = (target[0][1] + target[1][1]) / 2;
+    var scaleEnabled = item.face_scale_match === true, scale = 1, eyeScale = 1;
+    var body = item.alignToSurroundings === true;
+    if (scaleEnabled && !body) {
+        if (source.length < 5) throw new Error("Для подгонки масштаба нужны все пять точек лица.");
+        var eyeWidth = gfpDistance(source[0][0], source[0][1], source[1][0], source[1][1]);
+        var faceHeight = gfpDistance(sx, sy, (source[3][0]+source[4][0])/2, (source[3][1]+source[4][1])/2);
+        var d = Number(item.target_face_width), h = Number(item.target_face_height);
+        if (!(eyeWidth > 1 && faceHeight > 1 && d > 1 && h > 1))
+            throw new Error("Не удалось надёжно рассчитать размер лица для масштабирования.");
+        eyeScale = gfpEstimateFaceScale(d / eyeWidth, h / faceHeight);
+        scale = eyeScale;
+        if (!(scale >= .25 && scale <= 4)) throw new Error("Недопустимый масштаб лица.");
+    }
+
+    var faceAngle = Math.atan2(target[1][1]-target[0][1], target[1][0]-target[0][0]) -
+        Math.atan2(source[1][1]-source[0][1], source[1][0]-source[0][0]);
+    var angle = allowRotation && Math.abs(faceAngle) <= 5*Math.PI/180 ? faceAngle : 0;
+    var fit = body ? {scale:1} : gfpFitFaceGeometry(source, target, scale, scaleEnabled);
+    var plans = [], textures = item.texture_alignment || [];
+    function addMatch(part, measured) {
+        var points = [];
+        for (var n = 0; n < part.source_normalized.length; n++)
+            points.push([part.source_normalized[n][0]*sw, part.source_normalized[n][1]*sh]);
+        var t = gfpFitMatchedPoints(points, part.target_offsets, fit.scale, scaleEnabled,
+            allowRotation, source, target, part.weights, measured, body);
+        if (!t) return;
+        // A wide scale discrepancy needs a second, independent size cue.
+        if (!body && measured && scaleEnabled && Math.abs(Math.log(t.scale / eyeScale)) > .18) {
+            var heightRatio = Number(item.target_face_height) / faceHeight;
+            var g = item.group_alignment, rx = Number(item.source_width)/sw, ry = Number(item.source_height)/sh;
+            var groupScale = g && Math.abs(Math.log(rx/ry)) < .01 ? g.scale*Math.sqrt(rx*ry) : 0;
+            if (Math.abs(Math.log(t.scale / heightRatio)) > .10 &&
+                    !(groupScale > 0 && Math.abs(Math.log(t.scale / groupScale)) <= .10)) return;
+        }
+        t.edgeMatch = part.region == "joint" || part.region == "edge";
+        plans.push(t);
+    }
+    for (i = 0; i < textures.length; i++)
+        if (textures[i].region == "edge" || (!body && textures[i].region == "joint")) addMatch(textures[i], true);
+    if (item.clothing_alignment) addMatch(item.clothing_alignment, false);
+    for (i = 0; i < textures.length; i++)
+        if (!body && textures[i].region == "face") addMatch(textures[i], true);
+    function faceTransform(f, rotation) {
+        return {sourceX:sx, sourceY:sy, targetX:tx+f.offsetX, targetY:ty+f.offsetY,
+            scale:f.scale, angle:rotation};
+    }
+    if (body) {
+        for (i = 0; i < textures.length; i++) {
+            if (textures[i].region != "neck_shift") continue;
+            var shift = gfpNeckShift(textures[i], sw, sh, item.target_face_width);
+            if (shift) plans.push(shift);
+        }
+        var faceParts = item.autoFaceParts || [];
+        for (i = 0; i < faceParts.length; i++) {
+            var part = faceParts[i];
+            if (part.region != "face" || part.source_normalized.length < 8) continue;
+            var fp = [];
+            for (var j = 0; j < part.source_normalized.length; j++)
+                fp.push([part.source_normalized[j][0]*sw, part.source_normalized[j][1]*sh]);
+            var span = gfpDistance(source[0][0],source[0][1],source[1][0],source[1][1]);
+            var fs = scaleEnabled ? item.target_face_width/span : 1;
+            var ft = gfpFitMatchedPoints(fp,part.target_offsets,fs,scaleEnabled,allowRotation,source,target,null,true,false);
+            if (!ft) continue;
+            // Compare displacement at three points across the neck and collar.
+            var compatible = true, collar = plans[0], tolerance = Math.max(1,.065*item.target_face_width);
+            if (collar) {
+                for (j = -1; j <= 1; j++) {
+                    var x = sx + j*.7*span, y = sy + (j == 0 ? 2.8 : 1.8)*span;
+                    var a = gfpMapPlacementPoint(ft,x,y), b = gfpMapPlacementPoint(collar,x,y);
+                    if (gfpDistance(a[0],a[1],b[0],b[1]) > tolerance) compatible = false;
+                }
+            }
+            if (compatible) plans.unshift(ft);
+        }
+        plans.push(faceTransform({scale:1,offsetX:0,offsetY:0},0));
+    } else {
+        if (angle) plans.push(faceTransform(fit, angle));
+        plans.push(faceTransform(fit, 0));
+        plans.push(faceTransform({scale:scale, offsetX:0, offsetY:0}, 0));
+    }
+
+    for (i = 0; i < plans.length; i++) {
+        var t = plans[i];
+        try {
+            var rect = t.angle ? gfpAffinePlacement(t, width, height, sw, sh) :
+                gfpFacePlacement(t.sourceX, t.sourceY, t.targetX, t.targetY, t.scale, width, height, sw, sh);
+            return {rect:rect, angle:t.angle, scale:t.scale, edgeMatch:t.edgeMatch === true};
+        } catch (edgeError) {
+            if (i == plans.length - 1) throw edgeError;
+        }
+    }
+}
+
+function gfpMapPlacementPoint(t,x,y) {
+    var c = Math.cos(t.angle), s = Math.sin(t.angle);
+    x -= t.sourceX; y -= t.sourceY;
+    return [t.targetX + t.scale*(c*x-s*y), t.targetY + t.scale*(s*x+c*y)];
+}
+
+function gfpNeckShift(part, sw, sh, span) {
+    var p = part.source_normalized, q = part.target_offsets, count = p.length;
+    var tolerance = Math.max(.85, .022*span), offsets = [], best = null, bestCount = 0, bestError = Infinity;
+    for (var i = 0; i < count; i++) offsets.push([q[i][0]-p[i][0]*sw, q[i][1]-p[i][1]*sh]);
+    for (i = 0; i < count; i++) {
+        var votes = 0, dx = 0, dy = 0, error = 0, spread = 0;
+        for (var j = 0; j < count; j++) {
+            var dist = gfpDistance(offsets[i][0],offsets[i][1],offsets[j][0],offsets[j][1]);
+            if (dist > tolerance) continue;
+            votes++; dx += offsets[j][0]; dy += offsets[j][1]; error += dist*dist;
+            spread = Math.max(spread,gfpDistance(q[i][0],q[i][1],q[j][0],q[j][1]));
+        }
+        if (votes < Math.max(3,.7*count) || spread < .45*span) continue;
+        if (votes > bestCount || (votes == bestCount && error < bestError)) {
+            bestCount = votes; bestError = error;
+            best = {sourceX:0,sourceY:0,targetX:dx/votes,targetY:dy/votes,scale:1,angle:0,
+                edgeMatch:true};
+        }
+    }
+    return best;
+}
+
 function gfpFacePlacement(eyeX, eyeY, targetX, targetY, scale, width, height, sourceWidth, sourceHeight) {
     var values = [eyeX, eyeY, targetX, targetY, scale, width, height, sourceWidth, sourceHeight];
     for (var i = 0; i < values.length; i++) {
@@ -471,8 +601,8 @@ function gfpFacePlacement(eyeX, eyeY, targetX, targetY, scale, width, height, so
         offsetX: (left - x) * scale, offsetY: (top - y) * scale};
 }
 
-function gfpFitClothing(points, targets, scale, allowScale, allowRotation, eyes, targetEyes, weights) {
-    if (points.length < 10 || points.length != targets.length) return null;
+function gfpFitMatchedPoints(points, targets, scale, allowScale, allowRotation, eyes, targetEyes, weights, measured, body) {
+    if (points.length < (measured ? 6 : 10) || points.length != targets.length) return null;
     for(var valid=0;valid<points.length;valid++){
         if(!points[valid]||!targets[valid]||!isFinite(points[valid][0]+points[valid][1]+targets[valid][0]+targets[valid][1]))return null;
     }
@@ -494,7 +624,9 @@ function gfpFitClothing(points, targets, scale, allowScale, allowRotation, eyes,
     if(!(den>1))return null;
     var angle=allowRotation?Math.atan2(cross,dot):0;
     var fittedScale=allowScale?(dot*Math.cos(angle)+cross*Math.sin(angle))/den:scale;
-    if(!isFinite(fittedScale)||fittedScale<scale*.95||fittedScale>scale*1.05||Math.abs(angle)>8*Math.PI/180)return null;
+    var minScale = measured || body ? .70 : .95, maxScale = measured || body ? 1.43 : 1.05;
+    if(!isFinite(fittedScale)||fittedScale<.25||fittedScale>4||
+        (!body && (fittedScale<scale*minScale||fittedScale>scale*maxScale))||Math.abs(angle)>(measured?18:8)*Math.PI/180)return null;
     var c=Math.cos(angle)*fittedScale,s=Math.sin(angle)*fittedScale,error=0;
     for(i=0;i<points.length;i++){
         var dx=tx+c*(points[i][0]-sx)-s*(points[i][1]-sy)-targets[i][0];
@@ -502,11 +634,11 @@ function gfpFitClothing(points, targets, scale, allowScale, allowRotation, eyes,
         error+=weight(i)*(dx*dx+dy*dy);
     }
     var d=gfpDistance(targetEyes[0][0],targetEyes[0][1],targetEyes[1][0],targetEyes[1][1]);
-    if(!(d>1)||Math.sqrt(error/totalWeight)>.05*d)return null;
-    for(i=0;i<2;i++){
+    if(!(d>1)||Math.sqrt(error/totalWeight)>(measured ? Math.max(.85,.035*d) : .05*d))return null;
+    for(i=0;!body && i<2;i++){
         var ex=tx+c*(eyes[i][0]-sx)-s*(eyes[i][1]-sy);
         var ey=ty+s*(eyes[i][0]-sx)+c*(eyes[i][1]-sy);
-        if(gfpDistance(ex,ey,targetEyes[i][0],targetEyes[i][1])>.30*d)return null;
+        if(gfpDistance(ex,ey,targetEyes[i][0],targetEyes[i][1])>(body ? .95 : (measured ? .18 : .30))*d)return null;
     }
     return {sourceX:sx,sourceY:sy,targetX:tx,targetY:ty,scale:fittedScale,angle:angle};
 }
@@ -637,12 +769,12 @@ function gfpShowDialog(payload) {
     var placementTitle = bottom.add("statictext", undefined, "При вставке:");
     fixedSize(placementTitle, 100, 20);
     var placementOptionsWidth = 100;
-    var chFaceScaleMatch = addPlacementOption("Масштаб лица", "face_scale_match", 132,
-        "Равномерная подгонка масштаба лица. Поворот включается отдельно.");
-    var chClothing = addPlacementOption("Шея и одежда", "align_clothing", 136,
-        "Сопоставляет детали воротника и плеч выбранного дубля. При неуверенном совпадении используется лицо. Читает два кадра перед вставкой.");
-    var chRotation = addPlacementOption("Небольшой поворот", "allow_rotation", 170,
-        "До 8° по одежде при уверенном совпадении, иначе до 5° по линии глаз. Если не хватает краёв исходного кадра, используется совмещение без поворота.");
+    var chFaceScaleMatch = addPlacementOption("Подгонять размер лица", "face_scale_match", 180,
+        "Равномерно подгоняет размер лица. Проверяет масштаб по совпавшим деталям снимков, при большой поправке также по высоте лица или соседям.");
+    var chClothing = addPlacementOption("Учитывать шею и воротник", "align_clothing", 208,
+        "Совмещает по лицу, если при этом воротник остаётся на месте. При расхождении использует одежду выбранного ребёнка. Снимите галочку для совмещения только по лицу.");
+    var chRotation = addPlacementOption("Разрешить поворот", "allow_rotation", 154,
+        "До 18° по совпавшим деталям снимков, до 8° по воротнику или до 5° по глазам. Если не хватает краёв исходного кадра, используется совмещение без поворота.");
 
     function addPlacementOption(label, key, width, tip) {
         var control = bottom.add("checkbox", undefined, label);
@@ -1228,6 +1360,9 @@ function gfpInsertCandidate(payload, index) {
 
     var response = gfpApiRequest({
         command: "prepare_crop",
+        match_texture: true,
+        own_neckline: true,
+        allow_rotation: GFP_SETTINGS.allow_rotation === true,
         align_clothing: GFP_SETTINGS.align_clothing === true,
         query_id: payload.query_id,
         index: index,
@@ -1238,6 +1373,16 @@ function gfpInsertCandidate(payload, index) {
             "Python-сервер не ответил при подготовке фрагмента за 120 секунд. Повторите поиск лица.");
     }
 
+    if (GFP_SETTINGS.align_clothing && !response.message.own_neckline)
+        throw new Error("Для совмещения по собственной одежде обновите group_face_server.py и перезапустите сервер.");
+    response.message.alignToSurroundings = GFP_SETTINGS.align_clothing === true;
+    if (GFP_SETTINGS.align_clothing) {
+        var facial = gfpApiRequest({command:"prepare_crop", query_id:payload.query_id, index:index,
+            match_texture:true, own_neckline:true, align_clothing:false,
+            allow_rotation:GFP_SETTINGS.allow_rotation === true, face_scale_match:payload.face_scale_match === true}, 120000);
+        if (facial && facial.type == "answer" && facial.message)
+            response.message.autoFaceParts = facial.message.texture_alignment;
+    }
     var dialogs = app.displayDialogs, targetHistory = null, target = payload.target.document_id;
     var transaction = {savedSelection:null}, executionError = null, completed = false;
     var callback = "__gfpInsertHistory", previousCallback = $.global[callback];
@@ -1248,7 +1393,7 @@ function gfpInsertCandidate(payload, index) {
         // Единственное обращение к DOM: AM не предоставляет suspendHistory.
         $.global[callback] = function () {
             try {
-                completed = gfpInsertPrepared(payload, response.message, target, transaction);
+                completed = gfpInsertPrepared(payload, response.message, target, transaction, index);
             } catch (error) { executionError = error; }
         };
         app.activeDocument.suspendHistory("Замена лица", callback + "()");
@@ -1284,7 +1429,7 @@ function gfpInsertCandidate(payload, index) {
     }
 }
 
-function gfpInsertPrepared(payload, item, target, transaction) {
+function gfpInsertPrepared(payload, item, target, transaction, index) {
     var sourceDocument = null, sourcePath = null, sourceHistory = null;
     var sourceWasAlreadyOpen = false, previouslyOpenIDs = {}, sourceOpenedByScript = false;
     var insertStage = "подготовка фрагмента";
@@ -1333,110 +1478,38 @@ function gfpInsertPrepared(payload, item, target, transaction) {
         var expectedHeight = Number(payload.target.selection.bottom) - Number(payload.target.selection.top);
         var cropLeft, cropTop, cropRight, cropBottom;
         var faceScaleEnabled = item.face_scale_match === true;
-        var faceScale = 1.0;
-        var sourceCropWidth, sourceCropHeight;
-
         if (!item.is_raw && (openedSourceWidth != analysisSourceWidth || openedSourceHeight != analysisSourceHeight)) {
             throw new Error("Размер открытого исходного кадра не совпадает с размером, использованным распознаванием.");
         }
-        var affinePlacement = null, rotationDegrees = 0;
-        var placementOffsetX = 0;
-        var placementOffsetY = 0;
-        // Recompute from actual document dimensions in both insertion modes.
-        {
-            var kps = item.candidate_kps_normalized || [];
-            var offsets = item.target_eye_offsets || [];
-            if (kps.length < 2 || offsets.length < 2) {
-                throw new Error("Сервер не вернул геометрию глаз для вставки.");
-            }
-            var eye0x = Number(kps[0][0]) * openedSourceWidth;
-            var eye0y = Number(kps[0][1]) * openedSourceHeight;
-            var eye1x = Number(kps[1][0]) * openedSourceWidth;
-            var eye1y = Number(kps[1][1]) * openedSourceHeight;
-
-            if (faceScaleEnabled) {
-                if (kps.length < 5) {
-                    throw new Error("Для подгонки масштаба сервер не вернул все ключевые точки лица.");
-                }
-                var mouth0x = Number(kps[3][0]) * openedSourceWidth;
-                var mouth0y = Number(kps[3][1]) * openedSourceHeight;
-                var mouth1x = Number(kps[4][0]) * openedSourceWidth;
-                var mouth1y = Number(kps[4][1]) * openedSourceHeight;
-                var eyeWidth = gfpDistance(eye0x, eye0y, eye1x, eye1y);
-                var eyeMidX = (eye0x + eye1x) * 0.5;
-                var eyeMidY = (eye0y + eye1y) * 0.5;
-                var mouthMidX = (mouth0x + mouth1x) * 0.5;
-                var mouthMidY = (mouth0y + mouth1y) * 0.5;
-                var faceHeight = gfpDistance(eyeMidX, eyeMidY, mouthMidX, mouthMidY);
-                var targetFaceWidth = Number(item.target_face_width || 0);
-                var targetFaceHeight = Number(item.target_face_height || 0);
-                if (!(eyeWidth > 1) || !(faceHeight > 1) || !(targetFaceWidth > 1) || !(targetFaceHeight > 1)) {
-                    throw new Error("Не удалось надёжно рассчитать размер лица для масштабирования.");
-                }
-                // Eyes are the primary size cue. Mouth movement must not force
-                // the larger of two ratios, as it did in earlier versions.
-                faceScale = gfpEstimateFaceScale(targetFaceWidth / eyeWidth, targetFaceHeight / faceHeight);
-                if (!isFinite(faceScale) || faceScale < 0.25 || faceScale > 4.0) {
-                    throw new Error("Получен недопустимый коэффициент масштаба лица: " + String(faceScale));
-                }
-            }
-
-            var sourcePoints = [];
-            for (var pointIndex = 0; pointIndex < kps.length; pointIndex++) {
-                sourcePoints.push([Number(kps[pointIndex][0]) * openedSourceWidth,
-                                   Number(kps[pointIndex][1]) * openedSourceHeight]);
-            }
-            var baseScale = faceScale;
-            var fit = gfpFitFaceGeometry(sourcePoints, item.target_kps_offsets, baseScale, faceScaleEnabled);
-            faceScale = fit.scale;
-            var sourceAnchorX = (eye0x + eye1x) * 0.5;
-            var sourceAnchorY = (eye0y + eye1y) * 0.5;
-            var targetAnchorX = (Number(offsets[0][0]) + Number(offsets[1][0])) * 0.5;
-            var targetAnchorY = (Number(offsets[0][1]) + Number(offsets[1][1])) * 0.5;
-            var placement;
+        var plan, firstPlacementError;
+        var planForOpenDocument = function () {
+            return gfpPlanPlacement(item, GFP_SETTINGS.allow_rotation === true,
+                expectedWidth, expectedHeight, openedSourceWidth, openedSourceHeight);
+        };
+        try { plan = planForOpenDocument(); }
+        catch (error) { firstPlacementError = error; }
+        // Only decode the collar again when the measured edge fit cannot be
+        // used with the current settings or the actual bounds of the open RAW.
+        if (item.clothing_deferred && (!plan || !plan.edgeMatch)) {
+            var fallback = null;
             try {
-                placement = gfpFacePlacement(sourceAnchorX, sourceAnchorY,
-                    targetAnchorX + fit.offsetX, targetAnchorY + fit.offsetY,
-                    faceScale, expectedWidth, expectedHeight, openedSourceWidth, openedSourceHeight);
-            } catch (placementError) {
-                if (faceScale == baseScale && fit.offsetX == 0 && fit.offsetY == 0) throw placementError;
-                // A small correction must not make a previously usable crop
-                // fail at the source edge. Retry the established eye fit.
-                faceScale = baseScale;
-                placement = gfpFacePlacement(sourceAnchorX, sourceAnchorY, targetAnchorX, targetAnchorY,
-                    faceScale, expectedWidth, expectedHeight, openedSourceWidth, openedSourceHeight);
+                fallback = gfpApiRequest({command:"prepare_crop", query_id:payload.query_id,
+                    index:index, align_clothing:true, face_scale_match:faceScaleEnabled}, 120000);
+            } catch (requestError) {
+                if (!plan) throw firstPlacementError || requestError;
             }
-            var transform = null;
-            if (item.clothing_alignment) {
-                var clothingPoints = [], clothing = item.clothing_alignment;
-                for (var ci=0; ci<clothing.source_normalized.length; ci++) clothingPoints.push([
-                    Number(clothing.source_normalized[ci][0])*openedSourceWidth,
-                    Number(clothing.source_normalized[ci][1])*openedSourceHeight]);
-                transform = gfpFitClothing(clothingPoints, clothing.target_offsets, faceScale,
-                    faceScaleEnabled, GFP_SETTINGS.allow_rotation === true, sourcePoints, offsets, clothing.weights);
+            if (fallback && fallback.type == "answer" && fallback.message && fallback.message.clothing_alignment) {
+                item.clothing_alignment = fallback.message.clothing_alignment;
+                plan = planForOpenDocument();
             }
-            if (!transform && GFP_SETTINGS.allow_rotation === true) {
-                var angle = Math.atan2(Number(offsets[1][1])-Number(offsets[0][1]), Number(offsets[1][0])-Number(offsets[0][0])) - Math.atan2(eye1y-eye0y,eye1x-eye0x);
-                if (Math.abs(angle)<=5*Math.PI/180) transform = {sourceX:sourceAnchorX,sourceY:sourceAnchorY,
-                    targetX:targetAnchorX+fit.offsetX,targetY:targetAnchorY+fit.offsetY,scale:faceScale,angle:angle};
-            }
-            if (transform) {
-                try {
-                    affinePlacement = gfpAffinePlacement(transform,expectedWidth,expectedHeight,openedSourceWidth,openedSourceHeight);
-                    placement = affinePlacement; faceScale = transform.scale; rotationDegrees = transform.angle*180/Math.PI;
-                } catch (optionalPlacementError) {
-                    affinePlacement = null; rotationDegrees = 0; // retain the reliable face-only crop
-                }
-            }
-            cropLeft = placement.left;
-            cropTop = placement.top;
-            cropRight = placement.right;
-            cropBottom = placement.bottom;
-            sourceCropWidth = cropRight - cropLeft;
-            sourceCropHeight = cropBottom - cropTop;
-            placementOffsetX = affinePlacement ? 0 : placement.offsetX;
-            placementOffsetY = affinePlacement ? 0 : placement.offsetY;
         }
+        if (!plan) throw firstPlacementError;
+        var placement = plan.rect, faceScale = plan.scale, rotationDegrees = plan.angle * 180 / Math.PI;
+        var affinePlacement = plan.angle ? placement : null;
+        cropLeft = placement.left; cropTop = placement.top;
+        cropRight = placement.right; cropBottom = placement.bottom;
+        var sourceCropWidth = cropRight - cropLeft, sourceCropHeight = cropBottom - cropTop;
+        var placementOffsetX = placement.offsetX, placementOffsetY = placement.offsetY;
 
         insertStage = "обрезка исходного фрагмента";
         GFP_AM.crop(cropLeft, cropTop, cropRight, cropBottom);
@@ -1515,6 +1588,11 @@ function gfpInsertPrepared(payload, item, target, transaction) {
             if (GFP_AM.layerID() == originalLayerID) throw new Error("Photoshop не создал новый слой при вставке.");
             GFP_AM.deselect();
             GFP_AM.layerToFront();
+            var pasted = GFP_AM.layerBounds();
+            if (Math.round(pasted.right-pasted.left) != sourceCropWidth ||
+                    Math.round(pasted.bottom-pasted.top) != sourceCropHeight)
+                throw new Error("Размер слоя после вставки отличается от размера скопированного фрагмента.");
+            GFP_AM.moveLayer(pasteRect.left-pasted.left, pasteRect.top-pasted.top);
         } else {
             var layerBounds = GFP_AM.layerBounds();
             var layerWidth = layerBounds.right - layerBounds.left;

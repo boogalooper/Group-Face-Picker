@@ -463,6 +463,7 @@ class QueryCandidate:
     similarity: float
     crop: Tuple[int, int, int, int]
     is_active: bool = False
+    neighbours: Tuple[FaceRecord, ...] = ()
 
 
 @dataclass
@@ -3206,6 +3207,106 @@ def _face_scale_dimensions(face: FaceRecord, sx: float = 1.0, sy: float = 1.0) -
         return None
 
 
+def _eye_center(face: FaceRecord) -> complex:
+    return (complex(*face.kps[0]) + complex(*face.kps[1])) * 0.5
+
+
+def _nearby_faces(image: ImageRecord, selected: FaceRecord) -> Tuple[FaceRecord, ...]:
+    center = _eye_center(selected)
+    eye_width = abs(complex(*selected.kps[1]) - complex(*selected.kps[0]))
+    nearby = []
+    for face in image.faces:
+        if face is selected or len(face.kps) < 2:
+            continue
+        distance = abs(_eye_center(face) - center)
+        if eye_width < distance <= 24 * eye_width:
+            nearby.append((distance, face))
+    nearby.sort(key=lambda pair: pair[0])
+    return tuple(face for _, face in nearby[:10])
+
+
+def _group_alignment(candidate: QueryCandidate, context: QueryContext) -> Optional[Dict[str, float]]:
+    """Estimate local camera motion from other people, using cached detections only."""
+    import numpy as np
+    reference = next((item for item in context.candidates if item.is_active), None)
+    if reference is None or min(len(reference.neighbours), len(candidate.neighbours)) < 2:
+        return None
+    scores = _embedding_similarity_matrix(list(candidate.neighbours), list(reference.neighbours))
+    if scores is None or not np.isfinite(scores).all():
+        return None
+
+    def eyes(face, item, size):
+        return np.asarray(face.kps[:2], dtype=float) * [
+            size[0] / item.analysis_width, size[1] / item.analysis_height]
+
+    def midpoint(pair):
+        x, y = pair.mean(axis=0)
+        return complex(x, y)
+
+    donor_size = (candidate.width, candidate.height)
+    target_size = context.target_doc_size
+    source_origin = midpoint(eyes(candidate.face, candidate, donor_size))
+    target_origin = midpoint(eyes(reference.face, reference, target_size))
+    source, target, ratios = [], [], []
+    for i, row in enumerate(scores):
+        j = int(row.argmax())
+        column = scores[:, j]
+        score = row[j]
+        if (score < GROUP_IDENTITY_THRESHOLD or column.argmax() != i or
+                score - np.partition(row, -2)[-2] < .06 or
+                score - np.partition(column, -2)[-2] < .06):
+            continue
+        a = eyes(candidate.neighbours[i], candidate, donor_size)
+        b = eyes(reference.neighbours[j], reference, target_size)
+        span_a, span_b = np.linalg.norm(a[1] - a[0]), np.linalg.norm(b[1] - b[0])
+        if min(span_a, span_b) < 2:
+            continue
+        source.append(midpoint(a) - source_origin)
+        target.append(midpoint(b) - target_origin)
+        ratios.append(span_b / span_a)
+    if len(source) < 2:
+        return None
+
+    # Each child casts one vote, regardless of how many landmarks they have.
+    a, b = np.asarray(source), np.asarray(target)
+    d = context.target_face_width
+    tolerance = max(1.5, .15 * d)
+    best = None
+    for i in range(len(a)):
+        for j in range(i):
+            if abs(a[i] - a[j]) < 1 or abs(b[i] - b[j]) < 3 * d:
+                continue
+            motion = (b[i] - b[j]) / (a[i] - a[j])
+            residual = np.abs(motion * (a - a[i]) + b[i] - b)
+            keep = residual <= tolerance
+            count = int(keep.sum())
+            if count < (2 if len(a) == 2 else max(3, math.ceil(len(a) * 2 / 3))):
+                continue
+            rank = (count, -float(np.mean(residual[keep] ** 2)))
+            if best is None or rank > best[0]:
+                best = (rank, keep)
+    if best is None:
+        return None
+    keep = best[1]
+    a, b = a[keep], b[keep]
+    ac, bc = a.mean(), b.mean()
+    spread = np.linalg.norm(a - ac)
+    if spread < 1 or abs(ac) > 1.6 * spread / math.sqrt(len(a)):
+        return None  # The selected child is too far outside the supporting group.
+    motion = np.vdot(a - ac, b - bc) / (spread * spread)
+    scale = abs(motion)
+    shift = bc - motion * ac
+    if not (.25 <= scale <= 4 and abs(np.angle(motion)) <= math.radians(25)):
+        return None
+    relative = np.asarray(ratios)[keep] / scale
+    limit = .09 if len(a) == 2 else .20
+    if np.count_nonzero(np.abs(np.log(relative)) <= limit) < max(2, math.ceil(len(a) / 2)):
+        return None
+    if np.max(np.abs(motion * a + shift - b)) > tolerance:
+        return None
+    return {"scale": float(scale), "angle": float(np.angle(motion)), "dx": float(shift.real), "dy": float(shift.imag)}
+
+
 def _aligned_crop(
     candidate: FaceRecord,
     candidate_image: ImageRecord,
@@ -3214,6 +3315,7 @@ def _aligned_crop(
     selection: Dict[str, int],
     target_doc_width: int,
     target_doc_height: int,
+    defer_bounds: bool = False,
 ) -> Optional[Tuple[int, int, int, int]]:
     """Compute the translation-only eye-aligned crop in source pixels.
 
@@ -3254,7 +3356,7 @@ def _aligned_crop(
     right = left + crop_width
     bottom = top + crop_height
 
-    if _is_raw_path(Path(candidate_image.path)):
+    if defer_bounds or _is_raw_path(Path(candidate_image.path)):
         # Camera Raw may open the donor at dimensions different from rawpy's
         # native-size metadata. The JSX recalculates this rectangle from
         # normalized eyes after the real document has opened, so do not reject
@@ -3537,6 +3639,7 @@ def _select_child(payload: Dict[str, Any], job_id: Optional[str] = None) -> Dict
         # Include the active source in the preview list as a visual reference. It is
         # marked non-insertable in JSX, so the target document is never used as its
         # own donor.
+        adaptive = payload.get("adaptive_placement") is True
         active_crop = _aligned_crop(reference, reference_image, reference, reference_image, selection, doc_width, doc_height)
         if active_crop is None:
             active_crop = (selection["left"], selection["top"], selection["right"], selection["bottom"])
@@ -3552,6 +3655,7 @@ def _select_child(payload: Dict[str, Any], job_id: Optional[str] = None) -> Dict
                 similarity=1.0,
                 crop=active_crop,
                 is_active=True,
+                neighbours=_nearby_faces(reference_image, reference) if adaptive else (),
             )
         )
 
@@ -3573,7 +3677,7 @@ def _select_child(payload: Dict[str, Any], job_id: Optional[str] = None) -> Dict
             # Candidate discovery is always translation-only. Optional face-scale
             # matching is evaluated later, at insertion time, from the live setting.
             crop = _aligned_crop(
-                best_face, image, reference, reference_image, selection, doc_width, doc_height
+                best_face, image, reference, reference_image, selection, doc_width, doc_height, defer_bounds=adaptive
             )
             if crop is None:
                 outside_frame += 1
@@ -3591,6 +3695,7 @@ def _select_child(payload: Dict[str, Any], job_id: Optional[str] = None) -> Dict
                     analysis_width=image.width,
                     analysis_height=image.height,
                     face=best_face,
+                    neighbours=_nearby_faces(image, best_face) if adaptive else (),
                     similarity=best_similarity,
                     crop=crop,
                 )
@@ -3694,6 +3799,234 @@ def _refresh_previews(payload: Dict[str, Any]) -> Dict[str, Any]:
                 "preview_sort": saved["preview_sort"]}
 
 
+def _inside_neckline(item, xy, margin, span, lower=False):
+    """Keep the entire texture patch in the central area just beneath the chin."""
+    mouth_x = (item.face.kps[3][0] + item.face.kps[4][0]) * .5
+    depth = (xy[1] - item.face.bbox[3]) / span
+    half_width = (.51 + .30 * depth).clip(max=1.05 if lower else .83)
+    return ((depth - margin[1]/span >= -.03) & (depth + margin[1]/span <= (2.9 if lower else 1.65))
+            & (abs(xy[0] - mouth_x) + margin[0] <= half_width * span))
+
+
+def _matched_texture(candidate: QueryCandidate, context: QueryContext, include_edges: bool,
+                     allow_rotation: bool) -> List[Dict[str, Any]]:
+    """Match the selected child independently of the Photoshop mask."""
+    import numpy as np
+    from PIL import Image
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    ref = next(item for item in context.candidates if item.is_active)
+    # Patches are sampled in eye-relative coordinates with identical pixel pitch.
+    # Limit upsampling on small faces so interpolated pixels cannot create detail.
+    src_eye = np.asarray(candidate.face.kps[:2], dtype=float)
+    ref_eye = np.asarray(ref.face.kps[:2], dtype=float)
+    src_span = np.linalg.norm(src_eye[1] - src_eye[0])
+    ref_span = np.linalg.norm(ref_eye[1] - ref_eye[0])
+    pitch = min(58., src_span, ref_span)
+    if pitch < 14:
+        return []
+    origin = np.array([3.5, 2.5]) * pitch
+    size = tuple(np.ceil([7*pitch, 6*pitch]).astype(int))
+    doc_factor = np.asarray(context.target_doc_size) / [ref.analysis_width, ref.analysis_height]
+    sel = context.target_selection
+    offset = np.array([sel["left"], sel["top"]])
+    def sample(item, eye, span, angle, centered=False):
+        # Output pixel centres -> original analysis coordinates.
+        c, s = math.cos(angle), math.sin(angle)
+        basis = np.array([[c, -s], [s, c]]) * (span / pitch)
+        center = eye.mean(axis=0)
+        if centered:
+            center = np.array([(item.face.kps[3][0]+item.face.kps[4][0])/2,
+                               item.face.bbox[3]+(1.7 if centered == 2 else .82)*span])
+        start = center - basis @ origin
+        im, _, _ = _open_region_source(Path(item.source_path), min(1., 2*pitch/span))
+        try:
+            ratio = np.array(im.size) / [item.analysis_width, item.analysis_height]
+            mat = np.column_stack((basis, start)) * ratio[:, None]
+            tile = im.transform(size, Image.Transform.AFFINE, tuple(mat.ravel()),
+                                resample=Image.Resampling.BILINEAR)
+            try:
+                gray = np.asarray(tile.convert("L"), dtype=np.float32)
+            finally:
+                tile.close()
+        finally:
+            im.close()
+        return gray, basis, start
+
+    def peak(template, search, allowed=None):
+        radius = (search.shape[0] - template.shape[0]) // 2
+        t = template - template.mean()
+        norm = np.linalg.norm(t)
+        if norm < 4 * template.shape[0]:
+            return None
+        windows = sliding_window_view(search, t.shape)
+        # Summed-area tables keep the variable window normalization inexpensive.
+        def sums(array):
+            ii = np.pad(array, ((1,0),(1,0))).cumsum(0, dtype=float).cumsum(1)
+            n = t.shape[0]
+            return ii[n:,n:] - ii[:-n,n:] - ii[n:,:-n] + ii[:-n,:-n]
+        variance = sums(search*search) - sums(search)**2 / t.size
+        scores = np.einsum("ijxy,xy->ij", windows, t) / (norm*np.sqrt(np.maximum(variance, 1.)))
+        if allowed is not None:
+            scores[~allowed] = -2.
+        y, x = np.unravel_index(scores.argmax(), scores.shape)
+        score = scores[y,x]
+        if score < .81 or min(y,x,2*radius-y,2*radius-x) < 1:
+            return None
+        second = scores.copy()
+        second[max(0,y-3):y+4, max(0,x-3):x+4] = -1
+        if score - second.max() < .045:
+            return None
+        def fraction(left, center, right):
+            return float(np.clip(.5*(left-right)/min(-1.e-6, left-2*center+right), -.5, .5))
+        return np.array([x-radius+fraction(scores[y,x-1],score,scores[y,x+1]),
+                         y-radius+fraction(scores[y-1,x],score,scores[y+1,x])])
+
+    donor_axis = complex(*(src_eye[1]-src_eye[0]))
+    target_axis = complex(*(ref_eye[1]-ref_eye[0]))
+    roll = float(np.angle(donor_axis/target_axis))
+    if not allow_rotation or abs(roll) > math.radians(18):
+        roll = 0.
+    dst, db, ds = sample(ref, ref_eye, ref_span, 0)
+    def match_angle(trial_angle, centered=False):
+        src, sb, ss = sample(candidate, src_eye, src_span, trial_angle, centered)
+        face_box = np.asarray(ref.face.bbox, dtype=float).reshape(2,2)
+        radius = max(6, int(round((.56 if include_edges else .31)*pitch)))
+        half = max(4, int(round((.31 if centered == 2 else .15)*pitch)))
+        pad = radius+half
+        step = max(6, int(round((.19 if include_edges else .39)*pitch)))
+        def cut(array, x, y, h):
+            return array[y-h:y+h+1, x-h:x+h+1]
+        def allowed_centers(item, basis, start, span):
+            ys,xs = np.indices((size[1],size[0]), dtype=float) + .5
+            px = basis[0,0]*xs + basis[0,1]*ys + start[0]
+            py = basis[1,0]*xs + basis[1,1]*ys + start[1]
+            return _inside_neckline(item, (px,py), np.abs(basis).sum(axis=1)*(half+1), span, centered == 2)
+        if centered:
+            src_valid = allowed_centers(candidate,sb,ss,src_span)
+            dst_valid = allowed_centers(ref,db,ds,ref_span)
+        matches = []
+        for y in range(pad, size[1]-pad, step):
+            for x in range(pad, size[0]-pad, step):
+                q = np.array([x+.5, y+.5])
+                xy = db @ q + ds
+                in_face = (xy >= face_box[0]).all() and (xy <= face_box[1]).all()
+                if include_edges:
+                    if not _inside_neckline(ref, xy, np.abs(db).sum(axis=1)*(half+1), ref_span, centered == 2):
+                        continue
+                if not in_face and not include_edges:
+                    continue
+                # Exclude artificial borders of the sampled photos from both windows.
+                ps = sb @ q + ss
+                sm = np.abs(sb).sum(axis=1) * (pad+1)
+                dm = np.abs(db).sum(axis=1) * (pad+1)
+                if ((ps < sm).any() or (ps+sm >= [candidate.analysis_width,candidate.analysis_height]).any()
+                        or (xy < dm).any() or (xy+dm >= [ref.analysis_width,ref.analysis_height]).any()):
+                    continue
+                delta = peak(cut(dst,x,y,half), cut(src,x,y,pad), cut(src_valid,x,y,radius) if centered else None)
+                if delta is None:
+                    continue
+                if include_edges and not _inside_neckline(candidate, sb @ (q+delta) + ss,
+                                                          np.abs(sb).sum(axis=1)*(half+1), src_span, centered == 2):
+                    continue
+                ix, iy = np.rint(delta).astype(int)
+                back = peak(cut(src,x+ix,y+iy,half), cut(dst,x,y,pad), cut(dst_valid,x,y,radius) if centered else None)
+                if back is None or np.linalg.norm(back - ([ix,iy]-delta)) > 1.25:
+                    continue
+                matches.append((q+delta, q, bool(in_face and not include_edges)))
+        if len(matches) < (3 if include_edges else 6):
+            return []
+        a, b = [np.array([complex(*m[i]) for m in matches]) for i in (0,1)]
+        face = np.array([m[2] for m in matches])
+        def consensus(mask):
+            ids = np.flatnonzero(mask)
+            if len(ids) < 6:
+                return None
+            # A bounded, deterministic set of well separated pairs, followed by refitting.
+            seeds = ids[np.linspace(0,len(ids)-1,min(18,len(ids))).astype(int)]
+            best = None
+            for n,i in enumerate(seeds):
+                for j in seeds[:n]:
+                    if abs(a[i]-a[j]) < .6*pitch:
+                        continue
+                    m = (b[i]-b[j])/(a[i]-a[j])
+                    if not .72 < abs(m) < 1.4:
+                        continue
+                    errors = abs(m*(a[ids]-a[i])+b[i]-b[ids])
+                    keep = errors <= max(.85, .027*pitch)
+                    count = int(keep.sum())
+                    if count < max(6, .56*len(ids)):
+                        continue
+                    rank = (count, -float(errors[keep].mean()))
+                    if best is None or rank > best[0]:
+                        best = (rank, ids[keep])
+            if best is None:
+                return None
+            use = best[1]
+            z = b[use]
+            if min(np.ptp(z.real),np.ptp(z.imag)) < .45*pitch:
+                return None
+            return use
+        result = []
+        for region,mask in (("joint",np.ones(len(face),bool)),("edge",~face),("face",face)):
+            if region != "face" and not include_edges:
+                continue
+            use = consensus(mask)
+            if use is None or (region == "joint" and min(face[use].sum(), (~face[use]).sum()) < 4):
+                continue
+            pa = np.array([[z.real,z.imag] for z in a[use]]) @ sb.T + ss
+            pb = (np.array([[z.real,z.imag] for z in b[use]]) @ db.T + ds)*doc_factor - offset
+            result.append({"region":region, "source_normalized":(pa/[candidate.analysis_width,candidate.analysis_height]).tolist(),
+                           "target_offsets":pb.tolist()})
+        if include_edges:
+            pa = np.array([[z.real,z.imag] for z in a]) @ sb.T + ss
+            pb = (np.array([[z.real,z.imag] for z in b]) @ db.T + ds)*doc_factor - offset
+            result.append({"region":"neck_shift", "source_normalized":(pa/[candidate.analysis_width,candidate.analysis_height]).tolist(),
+                           "target_offsets":pb.tolist()})
+        return result
+
+    if include_edges:
+        found = match_angle(0.)
+        if abs(roll) > math.radians(3):
+            alternative = match_angle(roll)
+            def quality(parts):
+                return (any(p["region"] == "edge" for p in parts), len(parts[0]["target_offsets"]) if parts else 0)
+            if quality(alternative) > quality(found):
+                found = alternative
+        if not any(p["region"] == "edge" for p in found):
+            # Centre the retry on the collar in each image. A long face or
+            # independent head movement can place it outside the eye-based tile.
+            dst, db, ds = sample(ref, ref_eye, ref_span, 0, True)
+            retry = match_angle(0., True)
+            if retry and (not found or retry[0]["region"] == "edge" or
+                          len(retry[0]["target_offsets"]) > len(found[0]["target_offsets"])):
+                found = retry
+        edge = next((p for p in found if p["region"] == "edge"), None)
+        large_scale = False
+        if edge:
+            # Folds in a small collar patch can look like zoom. Verify a large
+            # change in framing against a wider patch on the child's own shirt.
+            pa = np.array(edge["source_normalized"]) * context.target_doc_size
+            pb = np.array(edge["target_offsets"])
+            ratio = np.linalg.norm(pb-pb.mean(axis=0)) / max(1.,np.linalg.norm(pa-pa.mean(axis=0)))
+            donor_eye = np.linalg.norm((src_eye[1]-src_eye[0])*np.asarray(context.target_doc_size) /
+                                       [candidate.analysis_width,candidate.analysis_height])
+            eye_ratio = context.target_face_width / max(1., donor_eye)
+            large_scale = (abs(math.log(max(.01,ratio))) > .10 and
+                           abs(math.log(max(.01,ratio)/max(.01,eye_ratio))) > .10)
+        if not edge or large_scale:
+            dst, db, ds = sample(ref, ref_eye, ref_span, 0, 2)
+            lower = match_angle(0., 2)
+            if lower and lower[0]["region"] == "edge":
+                found = lower + [p for p in found if p["region"] == "neck_shift"]
+            elif lower:
+                found.extend(lower)
+            LOGGER.info("[ALIGN] Collar retry %s: %s", candidate.name,
+                        [(p["region"],len(p["target_offsets"])) for p in found])
+        return found
+    return match_angle(roll)
+
+
 def _prepare_crop(payload: Dict[str, Any]) -> Dict[str, Any]:
     query_id = str(payload.get("query_id") or "")
     index = int(payload.get("index", -1))
@@ -3717,6 +4050,15 @@ def _prepare_crop(payload: Dict[str, Any]) -> Dict[str, Any]:
         "[INSERT] Selected %s, similarity %.3f, crop=%s, face-scale-match=%s",
         candidate.name, candidate.similarity, candidate.crop, live_scale_match,
     )
+    clothing = _config_bool(payload.get("align_clothing", False), False)
+    texture = []
+    if payload.get("match_texture") is True:
+        try:
+            texture = _matched_texture(candidate, context, clothing, payload.get("allow_rotation") is True)
+        except Exception as exc:
+            LOGGER.warning("[ALIGN] Local image match unavailable: %s", exc)
+    own_only = payload.get("own_neckline") is True
+    has_edge = any(part["region"] in ("joint", "edge") for part in texture)
     return {
         "source_path": candidate.source_path,
         "source_width": candidate.width,
@@ -3731,7 +4073,11 @@ def _prepare_crop(payload: Dict[str, Any]) -> Dict[str, Any]:
         "target_eye_offsets": context.target_eye_offsets,
         "target_kps_offsets": context.target_kps_offsets,
         "face_scale_match": bool(live_scale_match),
-        "clothing_alignment": _clothing_correspondences(candidate, context) if _config_bool(payload.get("align_clothing", False), False) else None,
+        "group_alignment": _group_alignment(candidate, context) if not (clothing and own_only) and len(candidate.neighbours) >= 2 else None,
+        "own_neckline": own_only,
+        "texture_alignment": texture,
+        "clothing_deferred": bool(clothing and has_edge and not own_only),
+        "clothing_alignment": _clothing_correspondences(candidate, context) if clothing and not has_edge and not own_only else None,
         "target_face_width": float(context.target_face_width),
         "target_face_height": float(context.target_face_height),
         "crop": {
